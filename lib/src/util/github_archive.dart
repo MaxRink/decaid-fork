@@ -1,17 +1,26 @@
 import 'dart:convert';
 
-import 'package:http/http.dart' as http;
 import 'package:reaprime/src/services/github_credentials.dart';
 import 'package:reaprime/src/services/github_rate_limit.dart';
 import 'package:reaprime/src/services/github_request.dart';
+import 'package:reaprime/src/services/release_request.dart';
 import 'package:reaprime/src/util/remote_error.dart';
 import 'package:reaprime/src/util/user_facing_exception.dart';
 
 class GitHubAsset {
   final String name;
   final String downloadUrl;
+  final int? id;
+  final String? digest;
+  final DateTime? updatedAt;
 
-  const GitHubAsset({required this.name, required this.downloadUrl});
+  const GitHubAsset({
+    required this.name,
+    required this.downloadUrl,
+    this.id,
+    this.digest,
+    this.updatedAt,
+  });
 }
 
 class GitHubRelease {
@@ -132,20 +141,7 @@ GitHubRelease _releaseFromJson(Object? release) {
       when tag.isNotEmpty) {
     return GitHubRelease(
       tag: tag,
-      assets: [
-        for (final asset in assets)
-          if (asset
-              case {
-                'name': final String name,
-                'browser_download_url': final String url,
-              }
-              when name.isNotEmpty && url.isNotEmpty)
-            GitHubAsset(name: name, downloadUrl: url)
-          else
-            throw const UserFacingFormatException(
-              'GitHub returned invalid release assets. Check the source and try again.',
-            ),
-      ],
+      assets: [for (final asset in assets) _assetFromJson(asset)],
     );
   }
   throw const UserFacingFormatException(
@@ -153,6 +149,64 @@ GitHubRelease _releaseFromJson(Object? release) {
   );
 }
 
+GitHubAsset _assetFromJson(Object? asset) {
+  if (asset is! Map) {
+    throw const UserFacingFormatException(
+      'GitHub returned invalid release assets. Check the source and try again.',
+    );
+  }
+  final name = asset['name'];
+  final url = asset['browser_download_url'];
+  if (name is! String || name.isEmpty || url is! String || url.isEmpty) {
+    throw const UserFacingFormatException(
+      'GitHub returned invalid release assets. Check the source and try again.',
+    );
+  }
+  final id = asset['id'];
+  final digest = asset['digest'];
+  final updatedAt = asset['updated_at'];
+  return GitHubAsset(
+    name: name,
+    downloadUrl: url,
+    id: id is int ? id : null,
+    digest: digest is String && digest.isNotEmpty ? digest : null,
+    updatedAt: updatedAt is String
+        ? DateTime.tryParse(updatedAt)?.toUtc()
+        : null,
+  );
+}
+
+final _branchSegmentPattern = RegExp(r'^[A-Za-z0-9_][A-Za-z0-9._-]*$');
+
+/// Accepts only a plain branch name: `/`-separated segments of ASCII letters,
+/// digits, `.`, `_` and `-`, none empty, starting with `.` or `-`, holding
+/// `..` or ending in `.` or `.lock`, and no `refs/` prefix. Such a name cannot
+/// change the API path it is put into, and it cannot name a pull request ref.
+void validateGitHubBranch(String branch) {
+  final segments = branch.split('/');
+  final valid =
+      branch.length <= 255 &&
+      segments.first != 'refs' &&
+      segments.every(
+        (segment) =>
+            _branchSegmentPattern.hasMatch(segment) &&
+            !segment.contains('..') &&
+            !segment.endsWith('.') &&
+            !segment.endsWith('.lock'),
+      );
+  if (!valid) {
+    throw const UserFacingFormatException(
+      'Invalid branch name. Use the name of a branch of the repository, '
+      'such as main.',
+    );
+  }
+}
+
+/// The commit at the tip of [branch] of [repo].
+///
+/// Resolved through the branches endpoint, which knows only the repository's
+/// own branches, so a pull request ref or a commit that exists only in a fork
+/// is refused instead of being served as if [repo] published it.
 Future<String> fetchGitHubBranchCommit(
   String repo,
   String branch, {
@@ -160,12 +214,13 @@ Future<String> fetchGitHubBranchCommit(
   GithubCredentialProvider? credentials,
 }) async {
   validateGitHubRepo(repo);
+  validateGitHubBranch(branch);
   final response = await githubGet(
-    'https://api.github.com/repos/$repo/commits/$branch',
+    'https://api.github.com/repos/$repo/branches/$branch',
     rateLimit: rateLimit ?? GithubRateLimit(),
     credentials: credentials,
   );
-  if (jsonDecode(response.body) case {'sha': final String commit}
+  if (jsonDecode(response.body) case {'commit': {'sha': final String commit}}
       when commit.isNotEmpty) {
     return commit;
   }
@@ -178,7 +233,7 @@ String gitHubCommitArchiveUrl(String repo, String commit) =>
     'https://github.com/$repo/archive/$commit.zip';
 
 Future<List<int>> downloadGitHubArchive(String url) async {
-  final response = await http.get(Uri.parse(url));
+  final response = await releaseGet(url);
   if (response.statusCode != 200) {
     throw remoteHttpError(response.statusCode);
   }

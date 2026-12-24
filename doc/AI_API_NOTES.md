@@ -46,6 +46,72 @@ routes additionally require an `extensions:manage` token while the native
 extension management protection setting is ON (OFF by default); see Extension
 Management Authorization.
 
+### Skin installation identity and exact addressing
+
+Skin manifest ids are not globally unique installation ids. `WebUIStorage`
+separates the declared `manifestId`, the normalized distribution `sourceKey`
+and the stable installation id exposed as public `id`. A remote installation's
+logical identity is source plus manifest id; local installations have
+independent local identity. Historical installation ids, directories,
+preferences and remembered origins are preserved, while new same-manifest
+copies get collision-safe source-qualified ids (remote) or random local ids,
+and retired ids stay reserved so another source cannot reuse them.
+`skin_installation_identity.dart` owns the id/reservation/plan model;
+`skin_installation_transaction.dart` owns the journaled commit/rollback.
+
+- One manifest id and one installation per GitHub distribution source is
+  still enforced. GitHub release source identity is case-insensitive
+  `owner/repository`; branch identity adds a case-sensitive branch. Release
+  and branch sources of one repository are distinct, and recognized aliases
+  resolve identically. A same-source package with a mismatched manifest id is
+  rejected without mutating the installation; a different source with the
+  same manifest id installs an independent copy.
+- Each installation owns its files, metadata, version, validators, last-checked
+  state and bundled classification. Installing a fork never overwrites,
+  reassigns, unprotects, deselects or automatically selects another copy. Do
+  not resolve missing or stale public ids through `manifestId`; stale or
+  ambiguous requests fail instead of selecting an arbitrary fork.
+- Every list/read/default/remove/update result and cross-skin asset request
+  addresses the exact installation `id`. Skin payloads also carry `manifestId`.
+  The install routes (`/webui/skins/install/github-release`, `.../github-branch`
+  and `.../url`) accept optional `adoptInstallationId`; it is not a new route.
+  Adoption targets only an exact unprotected local/detached installation with a
+  matching declaration and an unclaimed source, commits the association only
+  after a successful install, preserves the target id and selection, and
+  rejects invalid, stale, mismatched, claimed or racing targets without
+  mutation. Normal installs never adopt silently. Preserve the legacy Nova
+  detached-recovery proof behavior.
+- Removing a selected installation persists a deterministic usable fallback
+  (canonical Streamline, then bundled, then other usable installations, with
+  stable id order within each rank) when one exists. Extension-management
+  authorization is unchanged: all these mutation routes remain in
+  `extensionManagementRoutes` with the existing `[{}, extensionsManage]`
+  contract, and no public skin id substitutes for the separate shot-publication
+  installation credential.
+- The native skin selector (`lib/src/skin_selector/skin_selector_page.dart`)
+  labels each entry by name, source (GitHub release repository, GitHub branch
+  `owner/repository@branch`, redacted URL or Local), Bundled/User-installed
+  status and the installation id when names or manifest ids repeat. URL query,
+  fragment and credentials never reach display text or logs. The GitHub
+  Release/Branch dialogs offer an explicit **Installation target** choice for
+  unprotected local/detached installations, defaulting to a new copy. New remote
+  copies and new local ZIP copies are not auto-selected; selecting an entry
+  persists and serves its exact path, and removing the selected entry switches
+  to the persisted fallback (restarting the server if it was serving).
+- Browser storage and WebView origins are unchanged. Installation ids map to
+  existing stable-origin port assignment; a same-manifest fork is a different
+  installation with a separate origin and never inherits, copies or migrates
+  the original's browser storage. Legacy folder aliases transfer a remembered
+  port only for the same installation.
+
+Focused tests: `test/webui_source_identity_test.dart`,
+`test/webui_coexistence_test.dart`, `test/webui_cross_source_rest_test.dart`,
+`test/webui_installation_transaction_test.dart`,
+`test/webui_service_serving_selection_test.dart`,
+`test/skin_selector_install_test.dart`,
+`test/skin_selector_go_to_skin_test.dart`,
+`test/skin_selector_update_refresh_test.dart`.
+
 ### Patch Nullability
 
 `rejectExplicitNulls()` in `json_patch.dart` is the shared helper for refusing an explicit
@@ -113,6 +179,15 @@ The raw firmware upload buffers at most 16 MiB and cancels body reading after 60
 seconds. It returns `413` for either a declared or streamed overrun and `408` for a
 stalled body. Workflow PUT retains its smaller semantic bounds.
 
+### Firmware upload progress
+
+`POST /api/v1/machine/firmware` sets `shelf.io.buffer_output` to `false` on the
+progress response. A whole update can emit less than the default 8 KiB `dart:io`
+output buffer. With buffering enabled, clients can see no progress until the
+response closes. The regression test reads the `erasing` event over a socket
+before allowing the upload to finish; calling the handler directly bypasses the
+`shelf_io` adapter where buffering takes effect.
+
 ### Backup Import and Sync Invariants
 
 - A successful backup import requires at least one recognized selected payload; metadata alone is not payload.
@@ -170,14 +245,21 @@ never reports would hang the request. The timeout sits on the stream, before
 `.first`, so a timed-out request cancels its subscription; `Future.timeout` after
 `.first` would leave it listening until the next frame.
 
-`UnifiedDe1Transport.waterLevels` returns the subject's `.stream`, not
-`asBroadcastStream()`. Each `asBroadcastStream()` call builds a wrapper that keeps
+`UnifiedDe1Transport` exposes cancellation-preserving subject streams, not
+`asBroadcastStream()` wrappers. Each wrapper keeps
 its source subscription after its last listener cancels, so every `.first` read
 left a listener on the subject until disconnect, and a polled GET grew that set
-without bound. The remaining getters, except `bengleShotSample`, still use
-`asBroadcastStream()`. `shotSettings` (`De1Controller._readShotSettings`) and
-`calibration` (the calibration GET) also have per-request `.first` readers and
-leak the same way; they are left for a follow-up.
+without bound. Cached streams filter internal recovery-reset values before they
+reach consumers. Controller shot-settings reads put their timeout before `.first`
+so failed reads release their subscription too. Calibration response waits own and cancel their
+subscription on completion, timeout, failed dispatch and disconnect.
+
+Raw notification mirroring happens once at BLE/serial ingress, independently of
+typed consumers and replay. It covers state info, DE1/Bengle shot samples, shot
+settings, water levels and MMR responses. Initial characteristic reads, serial
+settings seeds and local settings writes are not notifications. Firmware-map and
+calibration notifications retain their existing typed-only delivery. Raw command
+read/write receipts keep their existing operation types and payload shape.
 
 ## WebSocket Conventions
 
@@ -297,6 +379,21 @@ section, or for development and automation from `--extensions-token` or the
   plugin source and approve updates can install one holding `api`, or add
   `api` to itself with one source write, which issue #1031 accepts as the
   delegated authority of the permission.
+- The server cannot tell a plugin's `fetch` from any other client on loopback or
+  the LAN, so a plugin managing another plugin, rewriting its own code or
+  permissions to gain `manage.extensions`, or installing, picking or serving a
+  skin (whose trusted page origin would then manage plugins for it, including
+  through `webUiPath`, `defaultSkinId` and `automaticUpdateCheck` in
+  `POST /api/v1/settings`) is refused in the runtime:
+  `PluginManager._hostApiFetchRefusal` checks the request after it connects and
+  before any header is sent, against `request.connectionInfo`, so a host name
+  cannot resolve one way for the check and another for the connection. Raw
+  `tcp`/`tls` to the API port is refused for the same reason: raw bytes cannot
+  be attributed to a route. The API port these checks compare with is
+  `PluginManager.hostApiPort`, which `startWebServer` wires to the
+  `ApiListener`'s bound port; do not give it a port of its own. Pages a plugin
+  serves are browser requests and stay under the browser-origin and credential
+  rules.
 - A bearer the token service recognises is removed from the request before
   handlers run, so plugin-defined endpoints never see it.
 - The scope is independent of `account:proxy`; each middleware checks its own.
@@ -309,47 +406,186 @@ section, or for development and automation from `--extensions-token` or the
   and the middleware's `automaticUpdateCheckEnabled`/`localOrigins`/`clock`
   parameters were deleted. Background scheduling still reads
   `automaticUpdateCheck` inside the update services.
-- The browser boundary is `extensionManagementBrowserOriginMiddleware`, the
-  outermost middleware in `buildWebServerHandler`, so it runs before
-  `accountProxyCorsMiddleware`, the general `corsHeaders` echo, authentication
-  and body reading. It classifies `Origin` through
-  `ExtensionManagementBrowserOrigins`: originless (no header) passes, trusted
+- The browser boundary is `browserAdmissionMiddleware`
+  (`webserver/browser_admission.dart`), the only browser-origin middleware in
+  `buildWebServerHandler`. It runs directly after the built-in page redirect and
+  before `accountProxyCorsMiddleware`, the CORS allowlist, authentication and
+  body reading, on every route. `buildWebServerHandler` requires
+  `browserOrigins`, so the pipeline cannot be built without it. The former
+  `extensionManagementBrowserOriginMiddleware` and the handler-level
+  `requireTrustedBrowserOrigin`/`isUntrustedBrowserOrigin` checks in the
+  settings, import and sync handlers were removed: an untrusted origin never
+  reaches a handler, so they were unreachable, and every refusal now has the
+  same body.
+- It classifies `Origin` through `ExtensionManagementBrowserOrigins`: trusted
   means scheme `http`, a literal local host (`localhost`, `127.0.0.1`, `::1` or
   a numeric local-interface address) and a port that is either the live skin
   page port (`WebUIService.browserOriginPorts`, which follows the active
-  server, restart and dynamic allocation) or the actual API listener port; every
-  other value is untrusted. A literal loopback host additionally needs socket
-  peer provenance: `classify` takes the `shelf.io.connection_info` context
-  value, and a loopback origin is trusted only when `remoteAddress` is loopback
-  or equals an address from the fresh interface listing. A missing, wrong-typed
-  or throwing peer, or a non-loopback peer that is not one of this device's
-  current addresses, is refused, so another machine's browser cannot borrow
-  `localhost`. The address listing is
-  `WebUIService.currentBrowserOriginAddresses()`, which enumerates the live
-  interfaces whenever a comparison needs them (no cache, no skin-serve gate, no
-  stale WiFi fallback), so it is available before any skin is served and a
-  retired address drops out without one; an enumeration failure is caught into
-  a fail-closed refusal. Nothing is taken from the request itself, so `Host`,
-  `Referer`, forwarding headers and DNS names cannot widen it, and a retired
-  port (including the port 3000 redirect) is not trusted. Untrusted actual
-  requests to the 18 routes are refused `403` before the handler. The three
-  body-gated routes are decided by `requireTrustedBrowserOrigin` in the handler:
-  import always (before the archive is read), a settings body that contains a
-  gated key, and a pull/two-way sync that includes `settings` (before any
-  network or write). Untrusted preflights for a guarded method on a guarded path
-  are refused `403` with no `access-control-*` headers before the general CORS
-  middleware can answer; that includes `POST /api/v1/settings`,
-  `/api/v1/data/import` and `/api/v1/data/sync`, whose relevance depends on a
-  body a preflight does not carry, so a browser cannot send a safe settings
-  write or a `push` sync as a JSON request from an untrusted origin even though
-  the actual request is admitted. Preflights for read-only methods on shared
-  paths and for plugin-defined routes keep the general answer. Handler-level
-  refusals are
-  marked in the response context and stripped of `access-control-*` by the outer
-  middleware (`_withoutAffirmativeCors`). Origin is not authentication: an
-  originless or forged-origin LAN client is unaffected, which is why
-  originless LAN compatibility and the protected-mode recommendation for shared
-  deployments both stay explicit in `doc/Api.md`.
+  server, restart and dynamic allocation), the actual API listener port, or the
+  built-in API docs viewer port while `startApiDocsServer`'s bind succeeded
+  (`docsListenerPort` callback, null after `WebServerPortInUse`); every other
+  value is untrusted. A literal loopback host additionally needs socket peer
+  provenance: `classify` takes the `shelf.io.connection_info` context value,
+  and a loopback origin is trusted only when `remoteAddress` is loopback or
+  equals an address from the fresh interface listing, so another machine's
+  browser cannot borrow `localhost`. The address listing is
+  `WebUIService.currentBrowserOriginAddresses()`; the middleware takes one
+  `snapshot()` per request, so a request enumerates the interfaces at most
+  once however many checks it needs, and an enumeration failure is a
+  fail-closed refusal.
+- Before any of that, `admittedHostMiddleware` (`webserver/request_host.dart`)
+  is the first middleware of `buildWebServerHandler` and wraps every skin
+  listener (skin port, port 3000 entry, alias ports). It reads the raw `Host`
+  through `rawRequestHost` (forwarding headers ignored; no `Host` falls back to
+  the listener address, `0.0.0.0` on a wildcard bind, which is refused) and
+  admits only `isAdmittedHost`: numeric addresses except the unspecified ones,
+  `localhost`/`*.localhost`, `*.local`, `Platform.localHostname` and the
+  `allowedHostNames` setting (`hostNameAllowlist`, fed through
+  `WebUIService.allowedHostNamesProvider` from `SettingsController`). It runs
+  for every request, browser or not, because over plain HTTP browsers send no
+  Fetch Metadata and a rebound `fetch(..., {referrerPolicy: 'no-referrer'})`
+  carries no browser signal at all. Changing `allowedHostNames` over
+  `POST /api/v1/settings` goes through `requireExtensionManagement`; it is not
+  in `extensionManagementSettingsKeys`, so `host.localApi` cannot change it.
+- A request is a browser request when it carries `Origin`, `Referer` or any
+  `Sec-Fetch-*` header; everything else passes on. For a browser
+  request the middleware refuses `Forwarded` and `X-Forwarded-*` headers and
+  validates the raw `Host` header with `directRequestHost`
+  (`webserver/request_host.dart`), never `requestedUri.host`: `dart:io`
+  builds `requestedUri` from `X-Forwarded-Host` and `X-Forwarded-Proto` when
+  they are present, so a rebound same-origin page could otherwise name the
+  device address in a header. `admitsBrowserHost` requires a numeric host to
+  be loopback or in the same listing (`isDeviceHost`) and a name to pass
+  `isAdmittedHost`; a name is still never a trusted origin.
+- With `Origin` it refuses every method from an untrusted origin, `GET`
+  included: `GET /api/v1/devices/scan` scans and connects, so "safe" methods
+  are not assumed to be side-effect free. Without `Origin` it reads
+  `Sec-Fetch-Site`: `none` and `same-origin` pass, `same-site` and a missing
+  value (a `Referer` without Fetch Metadata) pass only with a `Referer` whose
+  origin `classify` trusts (the device's other ports share its site), and
+  `cross-site` or an unknown value is refused. That closes navigation,
+  prefetch and `<img>`-triggered GETs to loopback, the only potentially
+  trustworthy URL a browser reaches the API on. To a plain-HTTP LAN address
+  browsers send no Fetch Metadata, and the default referrer policy drops the
+  `Referer` from an HTTPS page, so those arrive header-less and pass as
+  non-browser clients under the host name rule alone. A request the
+  rule admits is marked with `admittedBrowserRequestContextKey`; in protected
+  mode `extensionManagementAuthMiddleware` asks a request to a
+  `sideEffectGetRoutes` entry (`GET /api/v1/devices/scan`) for an
+  `extensions:manage` credential unless it carries that mark, which closes the
+  header-less navigation or `<img>` GET over plain HTTP. Each such route has a
+  `POST` form.
+- `classify` gets the raw `Host` address as `requestHost` and trusts a
+  non-loopback Origin or Referer only when its host equals it. Membership in
+  the device's addresses alone is not enough: on a network that reuses one of
+  them (overlapping private ranges, a VPN or second interface), a page at that
+  address belongs to another host and would otherwise get a CORS grant for the
+  device's other address.
+- `frameAncestorsMiddleware` (`request_host.dart`) stamps
+  `frame-ancestors` on every response of the API, skin and docs listeners,
+  appending to a route's own CSP rather than replacing it. The API lists
+  `'self'` plus `http://<raw Host>:<port>` for every trusted page port because
+  bundled skins (Insight, Streamline) embed `/api/v1/plugins/<id>/ui` from the
+  skin port; skin and docs pages get `'self'`. CSP host sources cannot spell an
+  IPv6 literal, so an IPv6 `Host` (or a forwarded request) gets `'self'` only.
+  The in-app WebView loads skins top level, so it is unaffected.
+- An admitted origin is recorded in the request context.
+  `browserCorsMiddleware`, which replaced the reflecting `shelf_cors_headers`
+  middleware at the same pipeline position, emits CORS headers only for that
+  recorded origin and adds `Vary: Origin` to every response.
+  `admittedWebSocketHandler` refuses an upgrade whose `Origin` is not the
+  recorded one, so a socket reached without the pipeline still fails closed.
+- Origin is not authentication: an originless or forged-origin LAN client is
+  unaffected, which is why originless LAN compatibility and the protected-mode
+  recommendation for shared deployments both stay explicit in `doc/Api.md`.
+  The privileged machine routes (`privilegedMachineRoutes`) share the
+  extension-management credential gate in `extensionManagementAuthMiddleware`,
+  so they read the protection mode and need `extensions:manage` only while it
+  is ON; a `push` or `two_way` sync is gated in `DataSyncHandler` through
+  `requireExtensionManagement` because the mode is in the body.
+- The skin server reads the same raw `Host` through `directRequestHost`: a
+  request with forwarding headers gets neither the skin API script nor the
+  account-proxy token, and the port 3000 entry and alias redirects send a name
+  that resolves to the device to a numeric address: `canonicalPageHost` over
+  the device addresses the name resolves to, and when that is ambiguous
+  `onLinkPageHost`, the candidate sharing the longest prefix with the peer
+  (at least /16 IPv4, /64 IPv6; dart:io exposes neither netmasks nor the
+  socket's local address). Only when nothing fits is the name kept. The
+  built-in pages keep `canonicalPageHost`'s fail-closed tie handling.
+- A name is still never authority, but a browser that reached a built-in page
+  through one would load a page whose every management request is then refused.
+  `builtinBrowserCanonicalRedirect` therefore canonicalises the *page entry*
+  only: `GET /` and `GET /index.html` on the docs listener
+  (`createApiDocsHandler` + `builtinApiDocsViewerPaths`) and
+  `GET /api/v1/plugins/settings.reaplugin/ui` on the API pipeline
+  (`builtinSettingsPagePath`), which is where `buildWebServerHandler` adds the
+  middleware - ahead of the origin middleware, authentication, body reading and
+  the plugin dispatch that would generate the page. The incoming `Host` decides
+  only whether a redirect is needed (`_requiresCanonicalPageHost` is false for a
+  numeric host or `localhost`, so a working numeric or localhost entry is never
+  redirected); an absent or unclassifiable `Host` on a page path answers `403`
+  from `_pageHostName` instead of serving the alias page, and `_pageHostName`
+  validates the whole value rather than accepting anything colon-free: a
+  bracketed host has to parse as an IPv6 literal with no zone id, a plain host
+  has to be dot-separated DNS labels of `A-Z`, `a-z`, `0-9`, `_` and `-` with an
+  optional trailing dot, and the optional port has to be `1`-`65535`. `/`, `?`,
+  `#`, `,`, `;`, `@`, internal whitespace or control characters, `[localhost]`,
+  a bracketed IPv4 address, port `0`, a port above `65535` and two ports are
+  refused, not treated as names. Nothing is built from the value either way.
+  The destination is
+  `canonicalPageHost`: a loopback peer keeps `127.0.0.1`/`::1`; otherwise the
+  listener's concrete bound address wins when it has one, and the fallback is
+  the peer's address family (IPv4-mapped peers are unmapped first) filtered to
+  usable addresses and deduplicated by raw address, with `null` unless exactly
+  one candidate remains. Unspecified, multicast and broadcast addresses, plus
+  link-local or scoped IPv6 addresses, are never destinations; no subnet, `/24` or `/64`
+  match is used to break a tie; `builtinPageLocation` brackets IPv6. This is an
+  interface-derived destination, not the accepted socket's own local address,
+  so a device with two current addresses of one family fails closed on a
+  hostname entry (open the numeric address instead) even though one of them
+  would have worked; `BuiltinPageListener.listenerAddress` only supplies the
+  bound address, and both `startWebServer` and `startApiDocsServer` bind
+  `0.0.0.0`, so in production that callback resolves to the wildcard and the
+  interface fallback is what runs. The
+  listener port comes from the same closures the origin policy uses, so an
+  unbound listener trusts nothing. Anything unreliable - no
+  `shelf.io.connection_info`, an unreadable peer, an unusable or ambiguous local
+  address, a throwing enumeration - answers `403`
+  `{"error":"This page is only served from the device address"}` rather than
+  guessing. The redirect carries only `http`, the numeric host, the bound port
+  and the requested page path: the incoming query string and credentials are
+  never copied, and the `Location` ends in an explicitly empty fragment, so the
+  answer reads `http://127.0.0.1:8080/api/v1/plugins/settings.reaplugin/ui#`
+  rather than the same URL without a fragment component. Omitting the fragment
+  is not enough: a browser reattaches the fragment of the page it entered
+  through whenever the redirect target has none, and that fragment never
+  appears in the HTTP request, so the redirect is the only place it can be
+  cleared. Both page surfaces (`createApiDocsHandler` and
+  `buildWebServerHandler`) go through `builtinPageLocation`, which supplies the
+  empty fragment. The answer carries `Cache-Control: no-store` plus
+  `Referrer-Policy: no-referrer`. It adds no trusted origin, so a direct
+  name-origin `POST`/`OPTIONS` stays `403` in both modes even with a valid
+  `extensions:manage` bearer; the browser simply ends up on the numeric origin
+  the existing policy already trusts. Nothing else is redirected: spec files,
+  `/api/v1/manifest`, third-party plugin pages and every mutation keep their
+  behaviour.
+- `assets/api/index.html` never trusts the shipped spec's `localhost` default
+  either: its inline script fetches `rest_v1.yml`/`websocket_v1.yml`, rewrites
+  only each server's `tablet-ip` `default` to `window.location.hostname` (the
+  numeric host after the redirect; no other variable or default is touched) and
+  hands the parsed spec to
+  `SwaggerUIBundle` as `spec`, falling back to `url: 'rest_v1.yml'` only when
+  the fetch or parse fails. The page fetches nothing but its own relative
+  specs, so it is not an open proxy. Keep the full spec compatible with the
+  shipped browser YAML parser: a parse failure takes the fallback and restores
+  Swagger's shipped `localhost` target. The multiline capability and calibration
+  lists use block style because js-yaml 5 rejects their former closing-bracket
+  indentation. `test/api/browser_spec_yaml_test.dart` guards that indentation
+  pitfall in both shipped specs.
+  `test/plugins/builtin_browser_requests.cjs` executes the inline script in a
+  Node VM but parses only the `servers:` blocks, not the whole YAML document.
+  Use a real browser to verify complete spec parsing and the resulting Execute
+  request destination.
 
 When adding a plugin or skin mutation route, add it to
 `extensionManagementRoutes` and declare `security: [{}, extensionsManage]` with
@@ -364,7 +600,8 @@ list, whether or not the spec mentions it.
 ### Focused Tests
 
 ```sh
-flutter test test/webserver/extension_management_auth_test.dart test/webserver/extension_management_route_coverage_test.dart test/api/extension_management_spec_test.dart
+flutter test test/webserver/extension_management_auth_test.dart test/webserver/extension_management_route_coverage_test.dart test/api/extension_management_spec_test.dart test/api/browser_spec_yaml_test.dart test/webserver/builtin_browser_compatibility_test.dart
+node --test test/plugins/builtin_browser_requests.cjs
 ```
 
 ## Decent Binary Protocol
@@ -497,6 +734,28 @@ flutter test test/unit/services/webserver/port_binding_test.dart
 flutter test test/unit/services/webserver/api_docs_server_port_test.dart
 flutter test test/unit/ui/webserver_port_conflict_app_test.dart
 ```
+
+## Skin In-App Browser Links (PR #1437)
+
+`classifySkinNavigation` sends `https://decentespresso.com` and
+`https://www.decentespresso.com` (port 443, no user info) to
+`launchInAppBrowser` in `lib/src/skin_feature/skin_view.dart`. It falls back
+to the system browser only when `supportsLaunchMode(inAppBrowserView)` is
+false or `launchUrl` throws. A `false` result is not a failure:
+
+- `url_launcher_ios` 6.4.1 returns `false` only for `InAppLoadResult.dismissed`
+  (the user closed the Safari view before the first load finished); load,
+  presentation and invalid-URL failures throw. Falling back on `false` would
+  open Safari after the user had already closed the page.
+- `url_launcher_android` 6.3.32 throws `ACTIVITY_NOT_FOUND` instead of
+  returning `false`. If the Custom Tab launch fails after the capability
+  check, `openUrlInApp` opens the plugin's own `WebViewActivity` and reports
+  success, so Decaid's system-browser fallback does not run on that path.
+  This is accepted; no native handling is added for it.
+- Desktop platforms report `inAppBrowserView` unsupported and go straight to
+  the system browser.
+
+Focused test: `test/unit/skin_feature/skin_in_app_browser_test.dart`.
 
 ## Keeping Notes Fresh
 
@@ -688,3 +947,168 @@ behavior is documented.
 - Metadata refreshes do not emit inventory updates. Do not add a metadata WebSocket until a concrete live-update need exists.
 - `GET /api/v1/scale/info` reports only the currently connected scale. Disconnected requests return `503`; a connected scale with unknown metadata returns `{}`. `firmwareVersion` is optional and opaque.
 - Keep connected-scale metadata separate from remembered-device inventory state; use the scale-info endpoint for it.
+
+## Skin Shot Publication (issue #1351)
+
+`POST /api/v1/account/shots/share` replaces the rejected #1352 design, which
+gave skin tokens `account:proxy:write`. Remembered consent is keyed by caller,
+not by operation, so widening the skin token would have turned every past
+"Allow" into silent permission to publish. The skin proxy stays read-only.
+
+- `ShotPublicationService` is the single fixed execution path for both the
+  HTTP handler and the embedded host bridge. `DecentProxyService.publishShot`
+  builds the fixed `support/api/shot_share?action=share&sn=&id=` request and
+  sends it through the same linked, auth-valid and generation-fenced path as
+  the proxy, skipping `_requireConsent` (publication authorization is the
+  operation-specific consent). One attempt, no retry. A 200 requires a
+  validated non-null `https://decentespresso.com/shot/<serial>/<shot id>` URL
+  with no dot or consecutive-dot path segments and valid serial/shot-id
+  bounds; an upstream 2xx with a missing, null, malformed or untrusted link is
+  `502 outcome_unknown` explaining the shot may already be public. Neither the
+  untrusted value nor the link is echoed or logged. The plain-text and
+  `{"url": ...}` upstream encodings remain accepted.
+- The HTTP route is confirmation-only. It never consults or stores a
+  persistent grant and trusts no page-supplied header or nonce;
+  `X-Decent-Skin-Context` and its CORS entry were removed. The previous
+  design's switch nonce was page-readable JavaScript, so it could not prove
+  the request came from the live embedded frame. The handler rejects
+  malformed UTF-8 JSON bodies as `400 invalid_request` while the shared
+  `RequestBodyReadException` paths still escape to the common 408/413
+  middleware. The `shareShot` helper keeps the HTTP status when an old or
+  unsupported endpoint answers without JSON, so the example can distinguish
+  unsupported 404/405 from `404 shot_not_found` without retrying or falling
+  back.
+- Persistent permission is only offered through the native WebView message
+  bridge (`SkinPublicationBridge`), which must supply native origin and
+  main-frame provenance. Pinned plugin facts: Android uses
+  `androidx.webkit.WebViewCompat.WebMessageListener.onPostMessage` with native
+  `sourceOrigin`/`isMainFrame` and needs the runtime
+  `WebViewFeature.WEB_MESSAGE_LISTENER` guard; iOS/macOS in the pinned
+  `flutter_inappwebview` fork build `onPostMessage` from
+  `WKScriptMessage.frameInfo`; Windows implements the listener in JavaScript
+  and the Linux package is a no-op stub, so both are treated as unavailable
+  (confirmation-only). The plugin's JavaScript `callHandler` bridge is not
+  used: Android computes its origin/frame metadata in page JavaScript.
+- The bridge requires `isMainFrame == true`, exactly
+  `http://localhost:<skin port>` as native origin, a live `SkinView` session
+  (mounted view, current controller attempt, current document/navigation
+  generation and trusted main-frame URI), and an active serving view whose
+  port, serving generation and hosted installation match. `SkinView` does not
+  force plugin scripts main-frame only: that global setting also governs
+  unrelated plugin scripts, and provenance comes from the native listener's
+  own `sourceOrigin` and `isMainFrame` metadata plus the native message codec.
+  For publication-enabled views on provenance-capable platforms, the plugin's
+  initial URL request is withheld until the native listener registration
+  settles and the skin document is loaded explicitly only while that
+  controller attempt is still current; a registration failure still loads the
+  skin once so the confirmation-only HTTP path remains available, and no-host
+  or unsupported views keep the plugin's initial request.
+  `onLoadStart` captures the document generation and a synchronous host
+  snapshot (skin key, port, serving generation, installation id) before any
+  async host setup; the `onLoadStop` commit binds only when that generation and
+  served installation are unchanged at completion, so a same-URL reload,
+  content-process termination or installation replacement while the commit is
+  awaiting cannot reauthorize the old bytes. The page supplies only
+  `{serial, shotId}` (plus a correlation id); the reply carries the same
+  `{status, body}` shape as HTTP.
+- `ShotPublicationAuthorizer` accepts only `skin:` callers and ignores
+  `--trust-consent` / `--trust-all-consent`. It returns a single-use
+  `ShotPublicationAuthorization` recording the operation, account id and
+  generation, HTTP token or live host view/session, installation and grant
+  generation. The proxy claims it once and re-checks it synchronously
+  immediately before the upstream send, after any credential read or OAuth
+  renewal awaits (`stillAllowed` plus the new `beforeDispatch`/`onDispatch`
+  hooks in `DecentAccountService` and `DecentOAuthSessionProvider`). The
+  minted authorization records the account and grant generations that the
+  awaited `_requireUnchanged` check verified, not freshly read values, and
+  that check re-reads the grant generation after its awaits, so a revocation
+  that lands while a required future is pending refuses instead of being
+  absorbed into a new approval. Invalidated pre-send gives
+  `409 authorization_changed` with zero upstream calls and no retry or HTTP
+  fallback. Once dispatch starts the guard no longer changes the outcome; a
+  lost post-send result is `502 outcome_unknown`.
+- `ShotPublicationGrantStore` keeps grants under its own credential-store key
+  (`shot_publication_grants`), keyed by skin key, host installation id and
+  `DecentAccountService.currentAccountId` (OAuth `accountId` or normalized
+  legacy email). Records without an installation id are dropped, so upgrades
+  (including `account_proxy_consent` and pre-fix grant shapes) start with no
+  grants and no consent reset. The installation id lives in the host-owned
+  hidden file `.rea_installation_id` inside the installed skin directory
+  (never in public skin JSON or `.rea_metadata.json`, and never accepted from
+  an install source): the host strips that reserved name at any depth from a
+  staged package, regular file or symlink, even when no new identity is
+  allocated, and the main skin server answers `404` for it on any path case
+  or nesting (redirect-only alias and entry listeners never serve files). It
+  is removed and persisted before a replacement becomes visible and rotated on
+  every successful install/replace/repair; existing managed installs receive
+  one on first host need after upgrade. Removal drops the id and prunes
+  grants. Detached/local packages without host metadata stay
+  confirmation-only. The main skin server and the cross-skin asset API answer
+  `404` for the marker at any path case or nesting; redirect-only alias and
+  entry listeners never serve files.
+  `DecentAccountService.accountBindingChanges`
+  emits synchronously on login/link, unlink, replacement, return and rejected
+  sessions, and revocation disables the affected grants in-process before
+  awaiting persistence. A failed revoke keeps the row visible with a retry
+  warning; until retry succeeds, a restart is not guaranteed to observe the
+  revoke, but no current request can use the disabled grant.
+  Account-binding clearing confirms the durable result in both directions:
+  after `delete` the record is read back, and a delete that returns normally
+  while leaving the record is treated as unconfirmed and replaced with an
+  empty list whose read-back is also confirmed. `clear()` returns `confirmed`
+  together with the affected grant records read from the stored record, or
+  the pre-clear in-memory snapshot flagged `affectedUnknown` when the record
+  itself cannot be read. The in-memory cache is emptied synchronously before
+  the await, and no durable success is reported when delete, overwrite or
+  read-back cannot be confirmed. A transient failure is recovered by normal
+  sign-in cleanup.
+  `bindShotPublicationGrantLifecycle` in `lib/main.dart` is the shared
+  account-binding and installation-reconciliation hookup used by production
+  and the lifecycle test; it handles every outcome without an uncaught async
+  error. A confirmed clear leaves the ordinary skin installation markers
+  untouched. If and only if a durable clear cannot be confirmed and affected
+  grant records are known, it revokes the existing host-owned
+  `.rea_installation_id` marker of every affected managed skin (active or
+  inactive) through `WebUIStorage.revokePublicationInstallationIdentity`.
+  That runs under the existing `_serializeSkinDestination` lock, reads the raw
+  on-disk marker rather than the suspended publication map, deletes it only
+  when it still equals the granted installation id, and leaves ungranted or
+  already-replaced markers alone. The next publication preparation lazily
+  assigns a fresh identity, so surviving stale grant bytes no longer match;
+  assets, paths, read consent, login/unlink and ordinary identity are
+  unchanged. The real managed-installation lifecycle test (two granted skins,
+  one inactive, plus an ungranted control; unlink, restart, normal OAuth
+  return and restart on the same account) shows the unconfirmed clear revoking
+  both granted markers while keeping the control, stale grant bytes still
+  present, the returned bridge request denied with a new prompt and zero
+  additional share POSTs, and renewed opt-in plus later restarts publishing
+  with the fresh identity while read consent and assets stay unchanged. An
+  unreadable grant record fails closed for the affected scope without a broad
+  marker reset. Marker revocation failures and grant reconciliation errors
+  are caught and logged; an unconfirmed clear whose marker deletion also fails
+  (both backings unavailable) is logged as unconfirmed, never as success, and
+  leaves the stale marker for a later retry that re-checks the raw marker. The
+  replacement control passes: replacing the account under the same failure
+  prompts and answers 403 with no new share request. Reconciliation runs only
+  when the active installation map is non-empty, so the startup subscription
+  made before `WebUIStorage` finishes scanning cannot prune persisted grants
+  against an empty map.
+- `extensionManagementAuthMiddleware` strips any `Authorization` header that
+  carries a host token before handlers run, so the share route resolves its
+  bearer in `shotPublicationAuthMiddleware`, which sits before it in
+  `buildWebServerHandler` and stores the token and caller in the request
+  context. A handler that reads the header itself always sees none.
+- Upstream facts verified in the original PR on 2026-12-18 (to re-verify
+  live with an authorized disposable shot): success is 200 with `url`
+  (`https://decentespresso.com/shot/<serial>/<server ts>`), sharing an
+  already-shared shot answers 200 with the same URL, and an unknown id
+  answers 404. Decaid validates and relays the upstream URL rather than
+  building one.
+
+Focused tests: `test/api/shot_publication_spec_test.dart`,
+`test/services/account/shot_publication_*_test.dart`,
+`test/services/account/decent_proxy_publish_shot_test.dart`,
+`test/unit/skin_feature/skin_publication_bridge_test.dart`,
+`test/webserver/shot_publication_handler_test.dart`,
+`test/webui_support/shot_publication_installation_test.dart`,
+`test/account/shot_publication_*_test.dart`.

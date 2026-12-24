@@ -5,9 +5,11 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
+import 'package:reaprime/src/plugins/plugin_compatibility.dart';
 import 'package:reaprime/src/plugins/plugin_loader_service.dart';
 import 'package:reaprime/src/plugins/plugin_manifest.dart';
 import 'package:reaprime/src/plugins/plugin_package.dart';
+import 'package:reaprime/src/plugins/plugin_replacement.dart';
 import 'package:reaprime/src/plugins/plugin_source.dart';
 import 'package:reaprime/src/plugins/plugin_version.dart';
 import 'package:reaprime/src/services/github_credentials.dart';
@@ -17,6 +19,9 @@ import 'package:reaprime/src/util/remote_error.dart';
 import 'package:reaprime/src/util/remote_update_exception.dart';
 import 'package:reaprime/src/util/remote_update_report.dart';
 import 'package:reaprime/src/webui_support/webui_zip_support.dart';
+
+export 'package:reaprime/src/plugins/plugin_source.dart'
+    show bundledPluginRepos;
 
 class PluginApprovalRequiredException implements Exception {
   final String message;
@@ -40,17 +45,13 @@ typedef ExtensionManagementApproval = Future<bool> Function(
 
 final _releaseTagPattern = RegExp(r'^v?\d+\.\d+\.\d+$');
 
-/// GitHub repositories the bundled plugins are published from. A bundled copy
-/// is the app-owned floor; this table lets an installed copy keep receiving
-/// releases from its canonical repo.
-const bundledPluginRepos = <String, String>{
-  'dye2.reaplugin': 'decentespresso/dye2',
-  'shot-upload.reaplugin': 'decentespresso/shot-upload',
-  'dcamp.reaplugin': 'decentespresso/decaid-dcamp-plugin',
-};
+typedef _PluginUpdateOutcome = ({
+  RemoteUpdateStatus status,
+  Map<String, dynamic>? details,
+});
 
 class PluginSourceService {
-  static const metadataFileName = '.rea_source.json';
+  static const metadataFileName = pluginSourceMetadataFileName;
 
   final PluginLoaderService _loader;
   final Map<String, String> _canonicalBundledRepos;
@@ -94,11 +95,54 @@ class PluginSourceService {
         .writeAsStringSync(jsonEncode(source.toJson()));
   }
 
+  /// Records [change] of [pluginId]'s provenance under the plugin's mutation
+  /// lock, unless an install, source write or removal replaced [read], the
+  /// record the change was worked out from.
+  Future<void> _updateSource(
+    String pluginId,
+    PluginSource read,
+    PluginSource Function(PluginSource current) change, {
+    PluginPendingUpdate? requirePending,
+  }) => _loader.withPluginMutationLock(
+    pluginId,
+    () async => _updateSourceLocked(
+      pluginId,
+      read,
+      change,
+      requirePending: requirePending,
+    ),
+  );
+
+  /// [_updateSource] for a caller already holding the mutation lock.
+  void _updateSourceLocked(
+    String pluginId,
+    PluginSource read,
+    PluginSource Function(PluginSource current) change, {
+    PluginPendingUpdate? requirePending,
+  }) {
+    final current = sourceFor(pluginId);
+    if (current == null || !current.sameInstallAs(read)) {
+      _log.info('Provenance of $pluginId changed meanwhile; not recording');
+      return;
+    }
+    if (requirePending != null) {
+      final pending = current.pendingUpdate;
+      if (pending == null || !pending.sameReviewAs(requirePending)) {
+        _log.info(
+          'Pending update of $pluginId changed meanwhile; not recording',
+        );
+        return;
+      }
+    }
+    _writeSource(pluginId, change(current));
+  }
+
   Future<PluginManifest> installFromGitHubRelease(
     String repo, {
     String? assetName,
     bool includePrerelease = false,
     ExtensionManagementApproval? approveExtensionManagement,
+    PluginReplacementApprover? approveReplacement,
   }) async {
     final release = await fetchLatestGitHubRelease(
       repo,
@@ -112,7 +156,10 @@ class PluginSourceService {
 
     return _withStaging((staging) async {
       _extractArchive(bytes, staging);
-      final package = resolvePluginPackage(staging);
+      final package = resolvePluginPackage(
+        staging,
+        hostVersion: _loader.hostVersion,
+      );
       _requireTagMatchesManifest(release.tag, package.manifest.version);
 
       final now = DateTime.now();
@@ -128,6 +175,7 @@ class PluginSourceService {
           lastChecked: now,
         ),
         approveExtensionManagement: approveExtensionManagement,
+        approveReplacement: approveReplacement,
       );
     });
   }
@@ -136,6 +184,7 @@ class PluginSourceService {
     String repo, {
     String branch = 'main',
     ExtensionManagementApproval? approveExtensionManagement,
+    PluginReplacementApprover? approveReplacement,
   }) async {
     final commit = await fetchGitHubBranchCommit(
       repo,
@@ -149,7 +198,10 @@ class PluginSourceService {
 
     return _withStaging((staging) async {
       _extractArchive(bytes, staging);
-      final package = resolvePluginPackage(staging);
+      final package = resolvePluginPackage(
+        staging,
+        hostVersion: _loader.hostVersion,
+      );
 
       final now = DateTime.now();
       return _install(
@@ -163,6 +215,7 @@ class PluginSourceService {
           lastChecked: now,
         ),
         approveExtensionManagement: approveExtensionManagement,
+        approveReplacement: approveReplacement,
       );
     });
   }
@@ -170,11 +223,15 @@ class PluginSourceService {
   Future<PluginManifest> installFromZip(
     String zipPath, {
     ExtensionManagementApproval? approveExtensionManagement,
+    PluginReplacementApprover? approveReplacement,
   }) async {
     final bytes = await File(zipPath).readAsBytes();
     return _withStaging((staging) async {
       _extractArchive(bytes, staging);
-      final package = resolvePluginPackage(staging);
+      final package = resolvePluginPackage(
+        staging,
+        hostVersion: _loader.hostVersion,
+      );
       return _install(
         package,
         PluginSource(
@@ -182,6 +239,7 @@ class PluginSourceService {
           installedAt: DateTime.now(),
         ),
         approveExtensionManagement: approveExtensionManagement,
+        approveReplacement: approveReplacement,
       );
     });
   }
@@ -189,8 +247,12 @@ class PluginSourceService {
   Future<PluginManifest> installFromFolder(
     String folderPath, {
     ExtensionManagementApproval? approveExtensionManagement,
+    PluginReplacementApprover? approveReplacement,
   }) async {
-    final package = resolvePluginPackage(Directory(folderPath));
+    final package = resolvePluginPackage(
+      Directory(folderPath),
+      hostVersion: _loader.hostVersion,
+    );
     return _install(
       package,
       PluginSource(
@@ -198,6 +260,7 @@ class PluginSourceService {
         installedAt: DateTime.now(),
       ),
       approveExtensionManagement: approveExtensionManagement,
+      approveReplacement: approveReplacement,
     );
   }
 
@@ -205,6 +268,9 @@ class PluginSourceService {
     PluginPackage package,
     PluginSource source, {
     ExtensionManagementApproval? approveExtensionManagement,
+    PluginReplacementApprover? approveReplacement,
+    PluginSource? replacing,
+    void Function(PluginSource? installedSource)? verifyInstalledSource,
   }) async {
     final candidate = package.manifest;
     final installed = _loader.getPluginManifest(candidate.id);
@@ -217,9 +283,13 @@ class PluginSourceService {
         !await approveExtensionManagement(candidate)) {
       throw PluginInstallDeclinedException(candidate.id);
     }
-    final manifest = await _loader.installPluginPackage(package.root);
-    _writeSource(manifest.id, source);
-    return manifest;
+    return _loader.installPluginPackage(
+      package.root,
+      source: source,
+      replacing: replacing,
+      approveReplacement: approveReplacement,
+      verifyInstalledSource: verifyInstalledSource,
+    );
   }
 
   /// Gives a bundled plugin the provenance of the repo it is published from,
@@ -258,25 +328,47 @@ class PluginSourceService {
           existing.repo == repo;
       if (!isBundledSource) continue;
 
+      final recordedVersion = _releaseTagVersion(existing.releaseTag);
+      if (recordedVersion == manifest.version) continue;
+
+      final advanced =
+          recordedVersion != null &&
+          comparePluginVersions(manifest.version, recordedVersion) > 0;
+      if (!advanced) {
+        _writeSource(pluginId, existing.copyWith(releaseTag: tag));
+        _log.info('Realigned bundled plugin source: $pluginId at $tag');
+        continue;
+      }
+
       final pending = existing.pendingUpdate;
       final pendingSatisfied =
           pending != null &&
           comparePluginVersions(manifest.version, pending.version) >= 0;
-      if (existing.releaseTag == tag && !pendingSatisfied) continue;
-
+      final incompatible = existing.incompatibleUpdate;
+      final incompatibleSatisfied =
+          incompatible != null &&
+          (incompatible.version != null
+              ? comparePluginVersions(
+                      manifest.version,
+                      incompatible.version!,
+                    ) >=
+                    0
+              : _releaseTagVersion(incompatible.releaseTag) ==
+                    manifest.version);
       _writeSource(
         pluginId,
         existing.copyWith(
           releaseTag: tag,
           clearPendingUpdate: pendingSatisfied,
+          clearIncompatibleUpdate: incompatibleSatisfied,
         ),
       );
       _log.info('Realigned bundled plugin source: $pluginId at $tag');
     }
   }
 
-  Future<void> updateAllPlugins() async {
-    final report = await checkForPluginUpdates();
+  Future<void> updateAllPlugins({bool automatic = false}) async {
+    final report = await checkForPluginUpdates(automatic: automatic);
     if (report.hasFailures) {
       throw RemoteUpdateException(
         attemptedCount: report.results.length,
@@ -285,10 +377,10 @@ class PluginSourceService {
     }
   }
 
-  Future<RemoteUpdateReport> checkForPluginUpdates() {
+  Future<RemoteUpdateReport> checkForPluginUpdates({bool automatic = false}) {
     final existing = _updateCheckReport;
     if (existing != null) return existing;
-    final report = _runPluginUpdates().whenComplete(() {
+    final report = _runPluginUpdates(automatic).whenComplete(() {
       _updateCheckReport = null;
       _updateCheck.value = null;
     });
@@ -297,7 +389,7 @@ class PluginSourceService {
     return report;
   }
 
-  Future<RemoteUpdateReport> _runPluginUpdates() async {
+  Future<RemoteUpdateReport> _runPluginUpdates(bool automatic) async {
     _log.info('Starting update check for managed plugins');
     seedBundledSources();
     final results = <RemoteUpdateItemResult>[];
@@ -305,12 +397,15 @@ class PluginSourceService {
     for (final manifest in _loader.availablePlugins) {
       final source = sourceFor(manifest.id);
       if (source == null || !source.kind.isManaged) continue;
+      if (automatic && source.kind == PluginSourceKind.githubBranch) continue;
 
       try {
+        final outcome = await _updatePlugin(manifest, source);
         results.add(
           RemoteUpdateItemResult(
             item: manifest.id,
-            status: await _updatePlugin(manifest, source),
+            status: outcome.status,
+            details: outcome.details,
           ),
         );
       } catch (e, st) {
@@ -323,9 +418,10 @@ class PluginSourceService {
           ),
         );
         try {
-          _writeSource(
+          await _updateSource(
             manifest.id,
-            source.copyWith(
+            source,
+            (current) => current.copyWith(
               lastChecked: DateTime.now(),
               lastError: remoteErrorMessage(e, action: 'update the plugin'),
             ),
@@ -344,10 +440,13 @@ class PluginSourceService {
     return RemoteUpdateReport(results);
   }
 
-  Future<RemoteUpdateStatus> _updatePlugin(
+  Future<_PluginUpdateOutcome> _updatePlugin(
     PluginManifest installed,
     PluginSource source,
   ) async {
+    if (_loader.requiresManualRecovery(installed.id)) {
+      throw const PluginManualRecoveryRequiredException();
+    }
     final now = DateTime.now();
 
     if (source.kind == PluginSourceKind.githubRelease) {
@@ -359,61 +458,97 @@ class PluginSourceService {
         credentials: credentials,
       );
       if (release.tag == source.releaseTag) {
-        _writeSource(
-          installed.id,
-          source.copyWith(lastChecked: now, clearLastError: true),
-        );
-        return RemoteUpdateStatus.alreadyCurrent;
-      }
-
-      final asset = _selectReleaseAsset(release, source.assetName);
-      final bytes = await downloadGitHubArchive(asset.downloadUrl);
-      return _withStaging((staging) async {
-        _extractArchive(bytes, staging);
-        final package = resolvePluginPackage(staging);
-        _requireSamePlugin(installed, package);
-        _requireTagMatchesManifest(release.tag, package.manifest.version);
-
-        final added = _addedPermissions(installed, package.manifest);
-        if (!await _mayAutoApproveAddedPermissions(
+        await _updateSource(
           installed.id,
           source,
-          added,
-        )) {
-          _log.info(
-            'Update of ${installed.id} to ${release.tag} needs approval for: '
-            '${added.join(', ')}',
-          );
-          _writeSource(
-            installed.id,
-            source.copyWith(
-              lastChecked: now,
-              clearLastError: true,
-              pendingUpdate: PluginPendingUpdate(
-                version: package.manifest.version,
-                releaseTag: release.tag,
-                addedPermissions: added,
-                detectedAt: now,
-              ),
-            ),
-          );
-          return RemoteUpdateStatus.pendingApproval;
-        }
-
-        await _install(
-          package,
-          PluginSource(
-            kind: PluginSourceKind.githubRelease,
-            repo: source.repo,
-            releaseTag: release.tag,
-            assetName: source.assetName,
-            includePrerelease: source.includePrerelease,
-            installedAt: now,
+          (current) => current.copyWith(
             lastChecked: now,
+            clearLastError: true,
+            clearIncompatibleUpdate: true,
           ),
         );
-        return RemoteUpdateStatus.updated;
-      });
+        return _updateOutcome(RemoteUpdateStatus.alreadyCurrent);
+      }
+
+      final GitHubAsset asset;
+      try {
+        asset = _selectReleaseAsset(release, source.assetName);
+      } catch (_) {
+        await _clearStaleIncompatible(installed.id, source, now);
+        rethrow;
+      }
+      if (_matchesIncompatibleRelease(
+        source.incompatibleUpdate,
+        pluginId: installed.id,
+        hostVersion: _loader.hostVersion,
+        releaseTag: release.tag,
+        asset: asset,
+      )) {
+        await _updateSource(
+          installed.id,
+          source,
+          (current) => current.copyWith(
+            lastChecked: now,
+            clearLastError: true,
+            clearPendingUpdate: true,
+          ),
+        );
+        return _incompatibleOutcome(source.incompatibleUpdate!);
+      }
+
+      final candidateSource = PluginSource(
+        kind: PluginSourceKind.githubRelease,
+        repo: source.repo,
+        releaseTag: release.tag,
+        assetName: source.assetName,
+        includePrerelease: source.includePrerelease,
+        installedAt: now,
+        lastChecked: now,
+      );
+      try {
+        final bytes = await downloadGitHubArchive(asset.downloadUrl);
+        return await _withStaging((staging) async {
+          _extractArchive(bytes, staging);
+          final package = resolvePluginPackage(
+            staging,
+            hostVersion: _loader.hostVersion,
+          );
+          _requireSamePlugin(installed, package);
+          _requireTagMatchesManifest(release.tag, package.manifest.version);
+
+          return _updateOutcome(
+            await _applyUnattendedUpdate(
+              source,
+              package,
+              candidateSource,
+              asset: asset,
+              now: now,
+            ),
+          );
+        });
+      } on PluginIncompatibleException catch (e) {
+        try {
+          _requireIncompatibleCandidateValid(
+            installed,
+            e,
+            releaseTag: release.tag,
+          );
+        } on PluginPackageException {
+          await _clearStaleIncompatible(installed.id, source, now);
+          rethrow;
+        }
+        return _handleIncompatibleUpdate(
+          installed,
+          source,
+          e,
+          releaseTag: release.tag,
+          asset: asset,
+          now: now,
+        );
+      } catch (_) {
+        await _clearStaleIncompatible(installed.id, source, now);
+        rethrow;
+      }
     }
 
     final branch = source.branch ?? 'main';
@@ -424,66 +559,340 @@ class PluginSourceService {
       credentials: credentials,
     );
     if (commit == source.commit) {
-      _writeSource(
+      await _updateSource(
         installed.id,
-        source.copyWith(lastChecked: now, clearLastError: true),
-      );
-      return RemoteUpdateStatus.alreadyCurrent;
-    }
-
-    final bytes = await downloadGitHubArchive(
-      gitHubCommitArchiveUrl(source.repo!, commit),
-    );
-    return _withStaging((staging) async {
-      _extractArchive(bytes, staging);
-      final package = resolvePluginPackage(staging);
-      _requireSamePlugin(installed, package);
-
-      final added = _addedPermissions(installed, package.manifest);
-      if (!await _mayAutoApproveAddedPermissions(installed.id, source, added)) {
-        _log.info(
-          'Update of ${installed.id} to $commit needs approval for: '
-          '${added.join(', ')}',
-        );
-        _writeSource(
-          installed.id,
-          source.copyWith(
-            lastChecked: now,
-            clearLastError: true,
-            pendingUpdate: PluginPendingUpdate(
-              version: package.manifest.version,
-              commit: commit,
-              addedPermissions: added,
-              detectedAt: now,
-            ),
-          ),
-        );
-        return RemoteUpdateStatus.pendingApproval;
-      }
-
-      await _install(
-        package,
-        PluginSource(
-          kind: PluginSourceKind.githubBranch,
-          repo: source.repo,
-          branch: branch,
-          commit: commit,
-          installedAt: now,
+        source,
+        (current) => current.copyWith(
           lastChecked: now,
+          clearLastError: true,
+          clearIncompatibleUpdate: true,
         ),
       );
-      return RemoteUpdateStatus.updated;
-    });
+      return _updateOutcome(RemoteUpdateStatus.alreadyCurrent);
+    }
+    if (_matchesIncompatibleBranch(
+      source.incompatibleUpdate,
+      pluginId: installed.id,
+      hostVersion: _loader.hostVersion,
+      commit: commit,
+    )) {
+      await _updateSource(
+        installed.id,
+        source,
+        (current) => current.copyWith(
+          lastChecked: now,
+          clearLastError: true,
+          clearPendingUpdate: true,
+        ),
+      );
+      return _incompatibleOutcome(source.incompatibleUpdate!);
+    }
+
+    final candidateSource = PluginSource(
+      kind: PluginSourceKind.githubBranch,
+      repo: source.repo,
+      branch: branch,
+      commit: commit,
+      installedAt: now,
+      lastChecked: now,
+    );
+    try {
+      final bytes = await downloadGitHubArchive(
+        gitHubCommitArchiveUrl(source.repo!, commit),
+      );
+      return await _withStaging((staging) async {
+        _extractArchive(bytes, staging);
+        final package = resolvePluginPackage(
+          staging,
+          hostVersion: _loader.hostVersion,
+        );
+        _requireSamePlugin(installed, package);
+
+        return _updateOutcome(
+          await _applyUnattendedUpdate(
+            source,
+            package,
+            candidateSource,
+            now: now,
+          ),
+        );
+      });
+    } on PluginIncompatibleException catch (e) {
+      try {
+        _requireIncompatibleCandidateValid(installed, e);
+      } on PluginPackageException {
+        await _clearStaleIncompatible(installed.id, source, now);
+        rethrow;
+      }
+      return _handleIncompatibleUpdate(
+        installed,
+        source,
+        e,
+        commit: commit,
+        now: now,
+      );
+    } catch (_) {
+      await _clearStaleIncompatible(installed.id, source, now);
+      rethrow;
+    }
   }
 
-  Future<PluginManifest> approvePendingUpdate(String pluginId) async {
+  _PluginUpdateOutcome _updateOutcome(RemoteUpdateStatus status) =>
+      (status: status, details: null);
+
+  _PluginUpdateOutcome _incompatibleOutcome(PluginIncompatibleUpdate update) =>
+      (
+        status: RemoteUpdateStatus.incompatible,
+        details: {
+          'minDecaidVersion': update.minDecaidVersion,
+          'hostVersion': update.hostVersion,
+          'message': pluginIncompatibilityMessage(
+            minDecaidVersion: update.minDecaidVersion,
+            hostVersion: update.hostVersion,
+          ),
+        },
+      );
+
+  void _requireIncompatibleCandidateValid(
+    PluginManifest installed,
+    PluginIncompatibleException error, {
+    String? releaseTag,
+  }) {
+    if (error.pluginId != null && error.pluginId != installed.id) {
+      throw PluginPackageException(
+        'Update for ${installed.id} carries plugin "${error.pluginId}"',
+      );
+    }
+    if (releaseTag == null) return;
+    _requireTagMatchesManifest(releaseTag, error.pluginVersion ?? '');
+  }
+
+  Future<void> _clearStaleIncompatible(
+    String pluginId,
+    PluginSource source,
+    DateTime now,
+  ) async {
+    if (source.incompatibleUpdate == null) return;
+    await _updateSource(
+      pluginId,
+      source,
+      (current) =>
+          current.copyWith(lastChecked: now, clearIncompatibleUpdate: true),
+    );
+  }
+
+  Future<_PluginUpdateOutcome> _handleIncompatibleUpdate(
+    PluginManifest installed,
+    PluginSource source,
+    PluginIncompatibleException error, {
+    required DateTime now,
+    String? releaseTag,
+    String? commit,
+    GitHubAsset? asset,
+  }) async {
+    final incompatible = PluginIncompatibleUpdate(
+      pluginId: installed.id,
+      version: error.pluginVersion,
+      releaseTag: releaseTag,
+      commit: commit,
+      assetName: asset?.name,
+      assetId: asset?.id,
+      assetDigest: asset?.digest,
+      assetUpdatedAt: asset?.updatedAt,
+      minDecaidVersion: error.minDecaidVersion,
+      hostVersion: _loader.hostVersion,
+      detectedAt: now,
+    );
+    await _updateSource(
+      installed.id,
+      source,
+      (current) => current.copyWith(
+        lastChecked: now,
+        clearLastError: true,
+        clearPendingUpdate: true,
+        incompatibleUpdate: incompatible,
+      ),
+    );
+    _log.warning(
+      'Update for ${installed.id} requires Decaid '
+      '${error.minDecaidVersion} or later; keeping '
+      '${installed.version} on ${_loader.hostVersion}',
+    );
+    return _incompatibleOutcome(incompatible);
+  }
+
+  bool _matchesIncompatibleRelease(
+    PluginIncompatibleUpdate? blocked, {
+    required String pluginId,
+    required String hostVersion,
+    required String releaseTag,
+    required GitHubAsset asset,
+  }) {
+    if (blocked == null) return false;
+    if (blocked.pluginId != pluginId) return false;
+    if (blocked.hostVersion != hostVersion) return false;
+    if (blocked.releaseTag != releaseTag || blocked.commit != null) {
+      return false;
+    }
+    return _assetMatchesStoredIdentity(
+      storedName: blocked.assetName,
+      storedId: blocked.assetId,
+      storedDigest: blocked.assetDigest,
+      storedUpdatedAt: blocked.assetUpdatedAt,
+      asset: asset,
+    );
+  }
+
+  bool _matchesIncompatibleBranch(
+    PluginIncompatibleUpdate? blocked, {
+    required String pluginId,
+    required String hostVersion,
+    required String commit,
+  }) {
+    if (blocked == null) return false;
+    return blocked.pluginId == pluginId &&
+        blocked.hostVersion == hostVersion &&
+        blocked.commit == commit &&
+        blocked.releaseTag == null;
+  }
+
+  bool _assetMatchesStoredIdentity({
+    required String? storedName,
+    required int? storedId,
+    required String? storedDigest,
+    required DateTime? storedUpdatedAt,
+    required GitHubAsset asset,
+  }) =>
+      storedName == asset.name &&
+      storedId == asset.id &&
+      storedDigest == asset.digest &&
+      storedUpdatedAt == asset.updatedAt;
+
+  Future<RemoteUpdateStatus> _applyUnattendedUpdate(
+    PluginSource source,
+    PluginPackage package,
+    PluginSource candidateSource, {
+    GitHubAsset? asset,
+    required DateTime now,
+  }) async {
+    final pluginId = package.manifest.id;
+    try {
+      await _install(
+        package,
+        candidateSource,
+        replacing: source,
+        approveReplacement: (replacement) =>
+            _approveUnattendedReplacement(pluginId, source, replacement),
+      );
+      return RemoteUpdateStatus.updated;
+    } on PluginReplacementApprovalRequiredException catch (e) {
+      final replacement = e.replacement;
+      final target = candidateSource.releaseTag ?? candidateSource.commit;
+      _log.info(
+        'Update of $pluginId to $target needs approval (added permissions: '
+        '${replacement.addedPermissions.join(', ')}; secure settings handed '
+        'over: ${replacement.handsOverSecureSettings})',
+      );
+      await _updateSource(
+        pluginId,
+        source,
+        (current) => current.copyWith(
+          lastChecked: now,
+          clearLastError: true,
+          clearIncompatibleUpdate: true,
+          pendingUpdate: PluginPendingUpdate(
+            version: package.manifest.version,
+            releaseTag: candidateSource.releaseTag,
+            commit: candidateSource.commit,
+            assetName: asset?.name,
+            assetId: asset?.id,
+            assetDigest: asset?.digest,
+            assetUpdatedAt: asset?.updatedAt,
+            stagedDigest: pluginPackageContentDigest(package.root),
+            addedPermissions: replacement.addedPermissions,
+            handsOverSecureSettings: replacement.handsOverSecureSettings,
+            detectedAt: now,
+          ),
+        ),
+      );
+      return RemoteUpdateStatus.pendingApproval;
+    }
+  }
+
+  Future<PluginReplacementDecision?> _approveUnattendedReplacement(
+    String pluginId,
+    PluginSource source,
+    PluginReplacement replacement,
+  ) async {
+    if (replacement.handsOverSecureSettings) return null;
+    final added = replacement.addedPermissions;
+    if (!await _mayAutoApproveAddedPermissions(pluginId, source, added)) {
+      return null;
+    }
+    return PluginReplacementDecision(approvedPermissions: added.toSet());
+  }
+
+  Future<PluginManifest> approvePendingUpdate(
+    String pluginId, {
+    bool? keepSecureSettings,
+    void Function(List<String>)? onSecureSettingsCleared,
+    ({PluginSource? source})? authorization,
+  }) async {
     final source = sourceFor(pluginId);
     final pending = source?.pendingUpdate;
     final installed = _loader.getPluginManifest(pluginId);
+    if (_loader.requiresManualRecovery(pluginId)) {
+      throw const PluginManualRecoveryRequiredException();
+    }
+    if (authorization != null &&
+        !_matchesAuthorizedSource(authorization.source, source)) {
+      throw PluginApprovalRequiredException(
+        'Update of $pluginId changed since it was approved; approve again',
+      );
+    }
     if (source == null || pending == null || installed == null) {
       throw PluginApprovalRequiredException(
         'Plugin $pluginId has no update awaiting approval',
       );
+    }
+    // Runs inside the loader's mutation lock, after it checked that [source]
+    // is still the installed provenance.
+    PluginReplacementDecision approval(PluginReplacement replacement) {
+      final handsOver = replacement.handsOverSecureSettings;
+      if (handsOver != pending.handsOverSecureSettings) {
+        _updateSourceLocked(pluginId, source, (current) {
+          final currentPending = current.pendingUpdate!;
+          return current.copyWith(
+            pendingUpdate: PluginPendingUpdate(
+              version: currentPending.version,
+              releaseTag: currentPending.releaseTag,
+              commit: currentPending.commit,
+              assetName: currentPending.assetName,
+              assetId: currentPending.assetId,
+              assetDigest: currentPending.assetDigest,
+              assetUpdatedAt: currentPending.assetUpdatedAt,
+              stagedDigest: currentPending.stagedDigest,
+              addedPermissions: currentPending.addedPermissions,
+              handsOverSecureSettings: handsOver,
+              detectedAt: currentPending.detectedAt,
+            ),
+          );
+        }, requirePending: pending);
+      }
+      return PluginReplacementDecision(
+        approvedPermissions: pending.addedPermissions.toSet(),
+        keepSecureSettings: keepSecureSettings,
+        onSecureSettingsCleared: onSecureSettingsCleared,
+      );
+    }
+
+    void verifyPending(PluginSource? currentSource) {
+      final currentPending = currentSource?.pendingUpdate;
+      if (currentPending == null || !currentPending.sameReviewAs(pending)) {
+        throw PluginApprovalRequiredException(
+          'Update of $pluginId changed since it was approved; approve again',
+        );
+      }
     }
 
     if (source.kind == PluginSourceKind.githubRelease) {
@@ -502,19 +911,44 @@ class PluginSourceService {
         credentials: credentials,
       );
       final asset = _selectReleaseAsset(release, source.assetName);
+      final assetChanged = !_assetMatchesStoredIdentity(
+        storedName: pending.assetName,
+        storedId: pending.assetId,
+        storedDigest: pending.assetDigest,
+        storedUpdatedAt: pending.assetUpdatedAt,
+        asset: asset,
+      );
       final bytes = await downloadGitHubArchive(asset.downloadUrl);
 
       return _withStaging((staging) async {
         _extractArchive(bytes, staging);
-        final package = resolvePluginPackage(staging);
+        final PluginPackage package;
+        try {
+          package = resolvePluginPackage(
+            staging,
+            hostVersion: _loader.hostVersion,
+          );
+        } on PluginIncompatibleException catch (e) {
+          await _recordIncompatibleApprovalFailure(
+            pluginId,
+            source,
+            pending,
+            e,
+            releaseTag: release.tag,
+            asset: asset,
+          );
+          rethrow;
+        }
         _requireSamePlugin(installed, package);
         _requireTagMatchesManifest(release.tag, package.manifest.version);
-        _requireApprovedCandidate(
+        await _requireApprovedCandidate(
           installed,
           source,
           pending,
           package,
           releaseTag: release.tag,
+          asset: asset,
+          assetChanged: assetChanged,
         );
 
         final now = DateTime.now();
@@ -529,10 +963,14 @@ class PluginSourceService {
             installedAt: now,
             lastChecked: now,
           ),
+          replacing: source,
+          approveReplacement: approval,
+          verifyInstalledSource: verifyPending,
         );
       });
     }
 
+    validateGitHubBranch(source.branch ?? 'main');
     final commit = pending.commit;
     if (commit == null) {
       throw PluginApprovalRequiredException(
@@ -546,9 +984,24 @@ class PluginSourceService {
 
     return _withStaging((staging) async {
       _extractArchive(bytes, staging);
-      final package = resolvePluginPackage(staging);
+      final PluginPackage package;
+      try {
+        package = resolvePluginPackage(
+          staging,
+          hostVersion: _loader.hostVersion,
+        );
+      } on PluginIncompatibleException catch (e) {
+        await _recordIncompatibleApprovalFailure(
+          pluginId,
+          source,
+          pending,
+          e,
+          commit: commit,
+        );
+        rethrow;
+      }
       _requireSamePlugin(installed, package);
-      _requireApprovedCandidate(
+      await _requireApprovedCandidate(
         installed,
         source,
         pending,
@@ -567,45 +1020,129 @@ class PluginSourceService {
           installedAt: now,
           lastChecked: now,
         ),
+        replacing: source,
+        approveReplacement: approval,
+        verifyInstalledSource: verifyPending,
       );
     });
+  }
+
+  bool _matchesAuthorizedSource(PluginSource? expected, PluginSource? current) {
+    if (expected == null || current == null) {
+      return expected == null && current == null;
+    }
+    if (!current.sameInstallAs(expected)) return false;
+    final expectedPending = expected.pendingUpdate;
+    final currentPending = current.pendingUpdate;
+    if (expectedPending == null || currentPending == null) {
+      return expectedPending == null && currentPending == null;
+    }
+    return currentPending.sameReviewAs(expectedPending);
+  }
+
+  Future<void> _recordIncompatibleApprovalFailure(
+    String pluginId,
+    PluginSource source,
+    PluginPendingUpdate pending,
+    PluginIncompatibleException error, {
+    String? releaseTag,
+    String? commit,
+    GitHubAsset? asset,
+  }) async {
+    final now = DateTime.now();
+    if (error.pluginId != null && error.pluginId != pluginId) {
+      await _updateSource(
+        pluginId,
+        source,
+        (current) =>
+            current.copyWith(lastChecked: now, clearPendingUpdate: true),
+        requirePending: pending,
+      );
+      throw PluginPackageException(
+        'Approved update for $pluginId carries plugin "${error.pluginId}"',
+      );
+    }
+    if (releaseTag != null) {
+      _requireTagMatchesManifest(releaseTag, error.pluginVersion ?? '');
+    }
+    await _updateSource(
+      pluginId,
+      source,
+      (current) => current.copyWith(
+        lastChecked: now,
+        clearLastError: true,
+        clearPendingUpdate: true,
+        incompatibleUpdate: PluginIncompatibleUpdate(
+          pluginId: pluginId,
+          version: error.pluginVersion ?? pending.version,
+          releaseTag: releaseTag ?? pending.releaseTag,
+          commit: commit ?? pending.commit,
+          assetName: asset?.name,
+          assetId: asset?.id,
+          assetDigest: asset?.digest,
+          assetUpdatedAt: asset?.updatedAt,
+          minDecaidVersion: error.minDecaidVersion,
+          hostVersion: _loader.hostVersion,
+          detectedAt: now,
+        ),
+      ),
+      requirePending: pending,
+    );
   }
 
   /// Rejects a candidate that is not the one whose permission delta the user
   /// approved, and records the candidate as the new pending update so the
   /// fresh delta is what gets reviewed next.
-  void _requireApprovedCandidate(
+  Future<void> _requireApprovedCandidate(
     PluginManifest installed,
     PluginSource source,
     PluginPendingUpdate approved,
     PluginPackage package, {
     String? releaseTag,
     String? commit,
-  }) {
-    final added = _addedPermissions(installed, package.manifest);
+    GitHubAsset? asset,
+    bool assetChanged = false,
+  }) async {
+    final added = addedPluginPermissions(installed, package.manifest);
     final unapproved = added
         .where((p) => !approved.addedPermissions.contains(p))
         .toList();
+    final stagedDigest = pluginPackageContentDigest(package.root);
     if (package.manifest.version == approved.version && unapproved.isEmpty) {
-      return;
+      if (!approved.bindsCandidate) return;
+      if (!assetChanged && approved.stagedDigest == stagedDigest) return;
     }
 
-    _writeSource(
+    final now = DateTime.now();
+    await _updateSource(
       installed.id,
-      source.copyWith(
+      source,
+      (current) => current.copyWith(
+        lastChecked: now,
+        clearIncompatibleUpdate: true,
         pendingUpdate: PluginPendingUpdate(
           version: package.manifest.version,
           releaseTag: releaseTag,
           commit: commit,
+          assetName: asset?.name,
+          assetId: asset?.id,
+          assetDigest: asset?.digest,
+          assetUpdatedAt: asset?.updatedAt,
+          stagedDigest: stagedDigest,
           addedPermissions: added,
-          detectedAt: DateTime.now(),
+          handsOverSecureSettings: approved.handsOverSecureSettings,
+          detectedAt: now,
         ),
       ),
+      requirePending: approved,
     );
-    throw PluginApprovalRequiredException(
-      'Update of ${installed.id} changed since it was approved '
-      '(${approved.version} -> ${package.manifest.version}); approve again',
-    );
+    final message = package.manifest.version == approved.version
+        ? 'Update of ${installed.id} changed since it was approved; '
+              'approve again'
+        : 'Update of ${installed.id} changed since it was approved '
+              '(${approved.version} -> ${package.manifest.version}); '
+              'approve again';
+    throw PluginApprovalRequiredException(message);
   }
 
   void _requireSamePlugin(PluginManifest installed, PluginPackage package) {
@@ -613,14 +1150,6 @@ class PluginSourceService {
     throw PluginPackageException(
       'Update for ${installed.id} carries plugin "${package.manifest.id}"',
     );
-  }
-
-  List<String> _addedPermissions(
-    PluginManifest installed,
-    PluginManifest candidate,
-  ) {
-    final added = candidate.permissions.difference(installed.permissions);
-    return added.map((p) => p.wireName).toList()..sort();
   }
 
   Future<bool> _mayAutoApproveAddedPermissions(
@@ -665,6 +1194,13 @@ class PluginSourceService {
         final decoded = jsonDecode(await rootBundle.loadString(asset));
         if (decoded is! Map<String, dynamic>) continue;
         if (decoded['id'] != pluginId) continue;
+        final header = readPluginManifestHeader(decoded);
+        final compatibility = evaluatePluginCompatibility(
+          minDecaidVersion: header.minDecaidVersion,
+          hostVersion: _loader.hostVersion,
+          pluginId: header.id,
+        );
+        if (!compatibility.compatible) continue;
         final manifest = PluginManifest.fromJson(decoded);
         return manifest.permissions.map((p) => p.wireName).toSet();
       } catch (e) {
@@ -700,11 +1236,16 @@ class PluginSourceService {
     return zips.single;
   }
 
+  String? _releaseTagVersion(String? tag) {
+    if (tag == null || !_releaseTagPattern.hasMatch(tag)) return null;
+    return tag.startsWith('v') ? tag.substring(1) : tag;
+  }
+
   void _requireTagMatchesManifest(String tag, String manifestVersion) {
     if (!_releaseTagPattern.hasMatch(tag)) {
       throw PluginPackageException('Release tag "$tag" is not X.Y.Z or vX.Y.Z');
     }
-    final normalized = tag.startsWith('v') ? tag.substring(1) : tag;
+    final normalized = _releaseTagVersion(tag);
     if (normalized != manifestVersion) {
       throw PluginPackageException(
         'Release tag "$tag" does not match manifest version '
