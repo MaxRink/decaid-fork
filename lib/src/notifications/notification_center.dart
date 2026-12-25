@@ -32,14 +32,20 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
             ),
           )
           .toList();
+      final hosts = notices
+          .where((notice) => notice.namespace == NotificationNamespace.host)
+          .toList();
+      final rawSeen = data['de1FirmwareSeen'];
+      if (rawSeen != null &&
+          (rawSeen is! List ||
+              rawSeen.any((entry) => entry is! String || entry.isEmpty))) {
+        throw const FormatException('Invalid notification seen history');
+      }
       if (notices.map((notice) => notice.key).toSet().length !=
               notices.length ||
-          notices
-                  .where(
-                    (notice) => notice.namespace == NotificationNamespace.host,
-                  )
-                  .length >
-              1 ||
+          hosts.length > _hostCapacity ||
+          hosts.map((notice) => notice.sourceId).toSet().length !=
+              hosts.length ||
           notices
                   .where(
                     (notice) =>
@@ -61,6 +67,9 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
           )) {
         throw const FormatException('Invalid notification snapshot capacity');
       }
+      _de1FirmwareSeen = rawSeen == null
+          ? {}
+          : (rawSeen as List).cast<String>().toSet();
       value = List.unmodifiable(notices);
       _revision = notices.fold(
         0,
@@ -75,6 +84,11 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
   }
 
   static const storageKey = 'private.notificationCenter.v1';
+  static const de1FirmwareSourceId = 'de1-firmware';
+  static const _hostCapacity = 2;
+  static bool _isDedicatedHost(NativeNotification notice) =>
+      notice.namespace == NotificationNamespace.host &&
+      notice.sourceId == de1FirmwareSourceId;
   static Future<bool> _persist(
     SharedPreferences? preferences,
     String snapshot,
@@ -91,6 +105,7 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
   }
 
   final Future<bool> Function(String) _save;
+  Set<String> _de1FirmwareSeen = {};
   Map<(NotificationNamespace, String, String), NotificationBinding> _bindings =
       {};
   Future<void> _queue = Future.value();
@@ -102,24 +117,25 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
   int get unreadCount => value.where((notice) => !notice.read).length;
   Future<void> get settled => _queue;
 
+  String _snapshot(List<NativeNotification> notices, Set<String> seen) =>
+      jsonEncode({
+        'version': 1,
+        'notices': [
+          for (final notice in notices)
+            if (!_isDedicatedHost(notice)) notice.toJson(),
+        ],
+        if (seen.isNotEmpty) 'de1FirmwareSeen': seen.toList()..sort(),
+      });
+
   Future<void> _serialize(Future<void> Function() operation) {
     final next = _queue.then((_) => operation());
     _queue = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
     return next;
   }
 
-  Future<void> _commit(
-    List<NativeNotification> notices, {
-    VoidCallback? onSaved,
-  }) async {
+  Future<void> _write(String snapshot) async {
     try {
-      if (_restoreFailed ||
-          !await _save(
-            jsonEncode({
-              'version': 1,
-              'notices': notices.map((notice) => notice.toJson()).toList(),
-            }),
-          )) {
+      if (_restoreFailed || !await _save(snapshot)) {
         throw const NotificationStorageException();
       }
     } catch (_) {
@@ -127,15 +143,85 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
       notifyListeners();
       throw const NotificationStorageException();
     }
+  }
+
+  void _hideDedicated(Iterable<NativeNotification> hidden) {
+    final keys = hidden.map((notice) => notice.key).toSet();
+    if (keys.isEmpty) return;
+    _bindings = Map.fromEntries(
+      _bindings.entries.where((entry) => !keys.contains(entry.key)),
+    );
+    value = List.unmodifiable(
+      value.where((visible) => !keys.contains(visible.key)),
+    );
+  }
+
+  Future<void> _commit(
+    List<NativeNotification> notices, {
+    VoidCallback? onSaved,
+  }) async {
+    final persisted = notices
+        .where((notice) => !_isDedicatedHost(notice))
+        .toList();
+    await _write(_snapshot(persisted, _de1FirmwareSeen));
     _error = null;
     onSaved?.call();
-    value = List.unmodifiable(notices);
+    final transient = [
+      for (final current in value.where(_isDedicatedHost))
+        notices.firstWhere(
+          (notice) =>
+              notice.key == current.key && notice.revision == current.revision,
+          orElse: () => current,
+        ),
+    ];
+    value = List.unmodifiable([...persisted, ...transient]);
   }
 
   Future<void> publish(
     NativeNotification incoming, {
     NotificationBinding? binding,
-  }) => _serialize(() async {
+  }) => _serialize(() => _publish(incoming, binding: binding));
+
+  void _hideNonMatchingDedicated(String? token) {
+    _hideDedicated(
+      value
+          .where(_isDedicatedHost)
+          .where((visible) => token == null || visible.id != token),
+    );
+  }
+
+  Future<void> syncDe1FirmwareNotice(
+    NativeNotification? notice, {
+    required bool Function() isCurrent,
+  }) {
+    if (notice != null &&
+        (notice.namespace != NotificationNamespace.host ||
+            notice.sourceId != de1FirmwareSourceId)) {
+      throw ArgumentError.value(notice, 'notice', 'Not a DE1 firmware notice');
+    }
+    if (isCurrent()) _hideNonMatchingDedicated(notice?.id);
+    return _serialize(() async {
+      if (!isCurrent()) return;
+      final token = notice?.id;
+      _hideNonMatchingDedicated(token);
+      if (notice == null || token == null) return;
+      final matching = value.any(
+        (visible) => _isDedicatedHost(visible) && visible.id == token,
+      );
+      if (_de1FirmwareSeen.contains(token) || matching) return;
+      if (!isCurrent()) return;
+      final displayed = notice.withState(revision: _revision + 1, read: false);
+      _revision = displayed.revision;
+      _de1FirmwareSeen = {..._de1FirmwareSeen, token};
+      value = List.unmodifiable([...value, displayed]);
+      await _write(_snapshot(value, _de1FirmwareSeen));
+    });
+  }
+
+  Future<void> _publish(
+    NativeNotification incoming, {
+    NotificationBinding? binding,
+  }) async {
     if (binding != null && !binding.isAlive()) return;
     var index = value.indexWhere((notice) => notice.key == incoming.key);
     if (index < 0 && incoming.namespace == NotificationNamespace.host) {
@@ -148,10 +234,14 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
     final previous = index < 0 ? null : value[index];
     if (previous == null) {
       final namespace = value.where(
-        (notice) => notice.namespace == incoming.namespace,
+        (notice) =>
+            notice.namespace == incoming.namespace &&
+            !(incoming.namespace == NotificationNamespace.host &&
+                _isDedicatedHost(notice)),
       );
       if ((incoming.namespace == NotificationNamespace.host &&
-              namespace.isNotEmpty) ||
+              !_isDedicatedHost(incoming) &&
+              namespace.length >= _hostCapacity) ||
           (incoming.namespace == NotificationNamespace.plugin &&
               (namespace.length >= 20 ||
                   namespace
@@ -209,7 +299,7 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
         };
       },
     );
-  });
+  }
 
   Future<void> markRead(List<NativeNotification> snapshot) =>
       _serialize(() async {
@@ -245,8 +335,10 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
 
   bool isConfirmed(NativeNotification notice) =>
       _matches(notice) &&
-      _bindings[notice.key]?.confirmed == true &&
-      _bindings[notice.key]?.isAlive() == true;
+      ((notice.namespace == NotificationNamespace.host &&
+              notice.sourceId == de1FirmwareSourceId) ||
+          (_bindings[notice.key]?.confirmed == true &&
+              _bindings[notice.key]?.isAlive() == true));
 
   NotificationActivation activation(NativeNotification notice) =>
       NotificationActivation(notice, _bindings[notice.key]);
@@ -288,6 +380,9 @@ class NotificationCenter extends ValueNotifier<List<NativeNotification>> {
         )
         .toList();
     if (removed.isEmpty) return;
+    if (removed.any(_isDedicatedHost)) {
+      _hideDedicated(removed.where(_isDedicatedHost));
+    }
     await _commit(value.where((notice) => !removed.contains(notice)).toList());
     _bindings = Map.fromEntries(
       _bindings.entries.where(

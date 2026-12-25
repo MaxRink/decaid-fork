@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:logging/logging.dart';
@@ -8,8 +7,10 @@ import 'package:saf_stream/saf_stream.dart';
 import 'package:saf_util/saf_util.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:reaprime/src/account/account_page.dart';
+import 'package:reaprime/src/plugins/plugin_compatibility.dart';
 import 'package:reaprime/src/plugins/plugin_loader_service.dart';
 import 'package:reaprime/src/plugins/plugin_manifest.dart';
+import 'package:reaprime/src/plugins/plugin_replacement.dart';
 import 'package:reaprime/src/plugins/plugin_source.dart';
 import 'package:reaprime/src/plugins/plugin_source_service.dart';
 import 'package:reaprime/src/services/account/decent_account_service.dart';
@@ -122,6 +123,8 @@ class PluginsSettingsView extends StatefulWidget {
 
 class _PluginsSettingsViewState extends State<PluginsSettingsView> {
   List<PluginManifest> _plugins = [];
+  List<PluginBlockedHeader> _blockedPlugins = [];
+  Map<String, PluginBlockedBundleUpdate> _blockedBundleUpdates = {};
   Map<String, PluginSource> _sources = {};
   bool _isLoading = true;
   String? _loadError;
@@ -160,6 +163,8 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
       if (!mounted) return;
 
       final plugins = widget.pluginLoaderService.availablePlugins;
+      final blockedPlugins = _readBlockedPlugins();
+      final blockedBundleUpdates = _readBlockedBundleUpdates();
       _sourceService.seedBundledSources();
       final sources = <String, PluginSource>{};
       for (final plugin in plugins) {
@@ -169,6 +174,8 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
 
       setState(() {
         _plugins = plugins;
+        _blockedPlugins = blockedPlugins;
+        _blockedBundleUpdates = blockedBundleUpdates;
         _sources = sources;
         _isLoading = false;
       });
@@ -182,6 +189,16 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
       });
     }
   }
+
+  List<PluginBlockedHeader> _readBlockedPlugins() =>
+      widget.pluginLoaderService.blockedPlugins;
+
+  Map<String, PluginBlockedBundleUpdate> _readBlockedBundleUpdates() => {
+    for (final update in widget.pluginLoaderService.blockedBundleUpdates)
+      update.pluginId: update,
+  };
+
+  String get _hostVersion => widget.pluginLoaderService.hostVersion;
 
   void _refreshPlugins() {
     _loadPlugins();
@@ -243,7 +260,7 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
       );
     }
 
-    if (_plugins.isEmpty) {
+    if (_plugins.isEmpty && _blockedPlugins.isEmpty) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -256,14 +273,96 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: _plugins.length,
-      itemBuilder: (context, index) {
-        final plugin = _plugins[index];
-        final isLoaded = widget.pluginLoaderService.isPluginLoaded(plugin.id);
-        return _buildPluginCard(context, plugin, isLoaded);
-      },
+    final total = _plugins.length + _blockedPlugins.length;
+    return SafeArea(
+      child: ListView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: total,
+        itemBuilder: (context, index) {
+          if (index < _plugins.length) {
+            final plugin = _plugins[index];
+            final isLoaded = widget.pluginLoaderService.isPluginLoaded(
+              plugin.id,
+            );
+            return _buildPluginCard(context, plugin, isLoaded);
+          }
+          return _buildBlockedPluginCard(
+            context,
+            _blockedPlugins[index - _plugins.length],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildBlockedPluginCard(
+    BuildContext context,
+    PluginBlockedHeader plugin,
+  ) {
+    final errorColor = Theme.of(context).colorScheme.error;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        plugin.name,
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        'v${plugin.version}',
+                        style: TextStyle(color: Colors.grey[600]),
+                      ),
+                    ],
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(LucideIcons.ellipsisVertical),
+                  onSelected: (value) {
+                    if (value == 'remove') {
+                      _confirmRemovePlugin(context, plugin.id);
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem<String>(
+                      value: 'remove',
+                      child: Text(
+                        'Remove',
+                        style: TextStyle(color: Colors.red),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.warning_amber_rounded, color: errorColor, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    plugin.message,
+                    style: TextStyle(color: errorColor),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -375,6 +474,8 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
               ),
             _buildSourceLine(context, plugin),
             _buildPendingUpdate(context, plugin),
+            _buildIncompatibleUpdate(context, plugin),
+            _buildBlockedBundleUpdate(context, plugin),
             const SizedBox(height: 8),
             FutureBuilder<bool>(
               future: widget.pluginLoaderService.shouldAutoLoad(plugin.id),
@@ -422,8 +523,59 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
                 );
               },
             ),
+            if (plugin.permissions.contains(PluginPermissions.api))
+              _buildMachineControlSwitch(context, plugin),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildMachineControlSwitch(
+    BuildContext context,
+    PluginManifest plugin,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          ShadSwitch(
+            value: widget.pluginLoaderService.machineControlGranted(plugin.id),
+            onChanged: (value) async {
+              try {
+                await widget.pluginLoaderService.setMachineControlGrant(
+                  plugin.id,
+                  value,
+                );
+                if (!context.mounted) return;
+                _showSnackBar(
+                  context,
+                  value
+                      ? '${plugin.name} may now control the machine'
+                      : '${plugin.name} can no longer control the machine',
+                );
+                setState(() {});
+              } catch (e, st) {
+                Logger('PluginsSettingsView')
+                    .warning('Failed to change machine control', e, st);
+                if (context.mounted) {
+                  _showSnackBar(
+                    context,
+                    'Failed to change machine control: $e',
+                    isError: true,
+                  );
+                }
+              }
+            },
+          ),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              'Allow machine control (start/stop shots, change machine '
+              'settings and calibration)',
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -506,6 +658,7 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
             '(${_shortCommit(source.commit)})',
       PluginSourceKind.localZip => 'Local ZIP snapshot',
       PluginSourceKind.localFolder => 'Local folder snapshot',
+      PluginSourceKind.localSource => 'Local source write',
     };
 
     final checked = source.lastChecked;
@@ -538,6 +691,49 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
     return commit.length > 7 ? commit.substring(0, 7) : commit;
   }
 
+  Widget _buildIncompatibleUpdate(BuildContext context, PluginManifest plugin) {
+    final update = _sources[plugin.id]?.incompatibleUpdate;
+    if (update == null) return const SizedBox.shrink();
+    final hostVersion = _hostVersion;
+    if (update.hostVersion != hostVersion) return const SizedBox.shrink();
+    final compatibility = evaluatePluginCompatibility(
+      minDecaidVersion: update.minDecaidVersion,
+      hostVersion: hostVersion,
+    );
+    if (compatibility.compatible) return const SizedBox.shrink();
+    final message = pluginIncompatibilityMessage(
+      minDecaidVersion: update.minDecaidVersion,
+      hostVersion: hostVersion,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Text(
+        'Update to ${update.version ?? 'a newer version'} is unavailable: '
+        '$message',
+        style: Theme.of(context).textTheme.labelMedium
+            ?.copyWith(color: Theme.of(context).colorScheme.error),
+      ),
+    );
+  }
+
+  Widget _buildBlockedBundleUpdate(
+    BuildContext context,
+    PluginManifest plugin,
+  ) {
+    final update = _blockedBundleUpdates[plugin.id];
+    if (update == null) return const SizedBox.shrink();
+    if (update.hostVersion != _hostVersion) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Text(
+        'Bundled update to ${update.bundledVersion} is unavailable: '
+        '${update.message}',
+        style: Theme.of(context).textTheme.labelMedium
+            ?.copyWith(color: Theme.of(context).colorScheme.error),
+      ),
+    );
+  }
+
   Widget _buildPendingUpdate(BuildContext context, PluginManifest plugin) {
     final pending = _sources[plugin.id]?.pendingUpdate;
     if (pending == null) return const SizedBox.shrink();
@@ -548,8 +744,8 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
         children: [
           Expanded(
             child: Text(
-              'Update to ${pending.version} needs approval: adds '
-              '${pending.addedPermissions.join(', ')}',
+              'Update to ${pending.version} needs approval: '
+              '${_pendingReasons(pending)}',
               style: Theme.of(context).textTheme.labelMedium,
             ),
           ),
@@ -563,12 +759,19 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
     );
   }
 
+  String _pendingReasons(PluginPendingUpdate pending) => [
+    if (pending.addedPermissions.isNotEmpty)
+      'adds ${pending.addedPermissions.join(', ')}',
+    if (pending.handsOverSecureSettings)
+      'the plugin holds stored passwords or tokens',
+  ].join('; ');
+
   Future<void> _approvePendingUpdate(
     BuildContext context,
     PluginManifest plugin,
     PluginPendingUpdate pending,
   ) async {
-    final approved = await showDialog<bool>(
+    final keepSecureSettings = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('Update ${plugin.name} to ${pending.version}?'),
@@ -576,13 +779,17 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('This update requests new permissions:'),
-            const SizedBox(height: 8),
-            ...pending.addedPermissions.map((p) => Text('• $p')),
+            if (pending.addedPermissions.isNotEmpty) ...[
+              const Text('This update requests new permissions:'),
+              const SizedBox(height: 8),
+              ...pending.addedPermissions.map((p) => Text('• $p')),
+            ],
             if (pending.addedPermissions.contains(
               PluginPermissions.manageExtensions.wireName,
             ))
               const ExtensionManagementWarning(),
+            if (pending.handsOverSecureSettings)
+              const _SecureSettingsChoiceNote(),
             const SizedBox(height: 12),
             Text(
               'Current permissions: '
@@ -591,24 +798,26 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Approve and update'),
-          ),
-        ],
+        actions: _replacementActions(
+          context,
+          approve: 'Approve and update',
+          choosesSecureSettings: pending.handsOverSecureSettings,
+        ),
       ),
     );
 
-    if (approved != true || !mounted || !context.mounted) return;
+    if (keepSecureSettings == null || !mounted || !context.mounted) return;
 
     await _runInstall(
       context,
-      () => _installReviewedUpdate(plugin.id, pending),
+      (removed) => _installReviewedUpdate(
+        plugin.id,
+        pending,
+        removed: removed,
+        keepSecureSettings: pending.handsOverSecureSettings
+            ? keepSecureSettings
+            : null,
+      ),
       successMessage: 'Plugin updated',
       action: 'update the plugin',
       retry: () async {
@@ -654,22 +863,21 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
 
   Future<PluginManifest> _installReviewedUpdate(
     String pluginId,
-    PluginPendingUpdate reviewed,
-  ) {
+    PluginPendingUpdate reviewed, {
+    required bool? keepSecureSettings,
+    required List<String> removed,
+  }) {
     final current = _sourceService.sourceFor(pluginId)?.pendingUpdate;
-    if (current == null ||
-        current.version != reviewed.version ||
-        current.releaseTag != reviewed.releaseTag ||
-        current.commit != reviewed.commit ||
-        !setEquals(
-          current.addedPermissions.toSet(),
-          reviewed.addedPermissions.toSet(),
-        )) {
+    if (current == null || !current.sameReviewAs(reviewed)) {
       throw PluginApprovalRequiredException(
         'The update changed. Review its permissions again.',
       );
     }
-    return _sourceService.approvePendingUpdate(pluginId);
+    return _sourceService.approvePendingUpdate(
+      pluginId,
+      keepSecureSettings: keepSecureSettings,
+      onSecureSettingsCleared: removed.addAll,
+    );
   }
 
   Future<void> _handleInstallAction(BuildContext context, String action) async {
@@ -741,18 +949,22 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
 
     await _runInstall(
       context,
-      () => release
+      (removed) => release
           ? _sourceService.installFromGitHubRelease(
               repo,
               assetName: detail.isEmpty ? null : detail,
               approveExtensionManagement: (candidate) =>
                   _approveExtensionManagement(context, candidate),
+              approveReplacement: (replacement) =>
+                  _approveReplacement(context, replacement, removed),
             )
           : _sourceService.installFromGitHubBranch(
               repo,
               branch: detail.isEmpty ? 'main' : detail,
               approveExtensionManagement: (candidate) =>
                   _approveExtensionManagement(context, candidate),
+              approveReplacement: (replacement) =>
+                  _approveReplacement(context, replacement, removed),
             ),
       successMessage: 'Plugin installed',
     );
@@ -768,10 +980,12 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
 
     await _runInstall(
       context,
-      () => _sourceService.installFromZip(
+      (removed) => _sourceService.installFromZip(
         path,
         approveExtensionManagement: (candidate) =>
             _approveExtensionManagement(context, candidate),
+        approveReplacement: (replacement) =>
+            _approveReplacement(context, replacement, removed),
       ),
       successMessage: 'Plugin installed',
     );
@@ -779,7 +993,7 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
 
   Future<void> _runInstall(
     BuildContext context,
-    Future<PluginManifest> Function() install, {
+    Future<PluginManifest> Function(List<String>) install, {
     required String successMessage,
     String action = 'install the plugin',
     Future<void> Function()? retry,
@@ -788,9 +1002,14 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
     setState(() => _isInstalling = true);
     ScaffoldMessenger.of(context).clearSnackBars();
     try {
-      final manifest = await install();
+      final removed = <String>[];
+      final manifest = await install(removed);
       if (context.mounted) {
-        _showSnackBar(context, '$successMessage: ${manifest.name}');
+        _showInstallResult(
+          context,
+          '$successMessage: ${manifest.name}',
+          removed,
+        );
       }
     } on PluginInstallDeclinedException {
       return;
@@ -804,19 +1023,21 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
                 ? UserFacingFormatException(e.message)
                 : e,
             action: action,
-            onRetry: () {
-              if (!mounted || !context.mounted) return;
-              if (retry != null) {
-                retry();
-              } else {
-                _runInstall(
-                  context,
-                  install,
-                  successMessage: successMessage,
-                  action: action,
-                );
-              }
-            },
+            onRetry: e is PluginManualRecoveryRequiredException
+                ? null
+                : () {
+                    if (!mounted || !context.mounted) return;
+                    if (retry != null) {
+                      retry();
+                    } else {
+                      _runInstall(
+                        context,
+                        install,
+                        successMessage: successMessage,
+                        action: action,
+                      );
+                    }
+                  },
           ),
         );
       }
@@ -875,14 +1096,17 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
         }
       }
 
+      final removed = <String>[];
       await _sourceService.installFromFolder(
         tempDir.path,
         approveExtensionManagement: (candidate) =>
             _approveExtensionManagement(context, candidate),
+        approveReplacement: (replacement) =>
+            _approveReplacement(context, replacement, removed),
       );
 
       if (context.mounted) {
-        _showSnackBar(context, 'Plugin installed successfully');
+        _showInstallResult(context, 'Plugin installed successfully', removed);
       }
       _refreshPlugins();
     } on PluginInstallDeclinedException {
@@ -929,6 +1153,124 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
     );
     return approved == true;
   }
+
+  void _showInstallResult(
+    BuildContext context,
+    String message,
+    List<String> removed,
+  ) {
+    if (removed.isEmpty) {
+      _showSnackBar(context, message);
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(message),
+        scrollable: true,
+        content: Text('Removed settings: ${removed.join(', ')}'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<PluginReplacementDecision> _approveReplacement(
+    BuildContext context,
+    PluginReplacement replacement,
+    List<String> removed,
+  ) async {
+    final installed = replacement.installed;
+    final candidate = replacement.candidate;
+    final added = replacement.addedPermissions;
+    final choosesSecureSettings = replacement.handsOverSecureSettings;
+    final keepSecureSettings = mounted && context.mounted
+        ? await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: Text(
+                'Replace ${installed.name} ${installed.version} with '
+                '${candidate.version}?',
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (replacement.sourceChanged)
+                    const Text(
+                      'This version comes from a different source than the '
+                      'installed one.',
+                    ),
+                  if (added.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text('It requests new permissions:'),
+                    const SizedBox(height: 8),
+                    ...added.map((p) => Text('• $p')),
+                  ],
+                  if (replacement.requiresSettingsReset)
+                    const Text(
+                      'The installed manifest cannot be read. Repair it or clear all settings, including passwords, to replace this plugin.',
+                    )
+                  else if (choosesSecureSettings)
+                    const _SecureSettingsChoiceNote(),
+                ],
+              ),
+              actions: _replacementActions(
+                context,
+                approve: replacement.requiresSettingsReset
+                    ? 'Replace and clear all settings'
+                    : 'Replace',
+                choosesSecureSettings:
+                    choosesSecureSettings && !replacement.requiresSettingsReset,
+              ),
+            ),
+          )
+        : null;
+    if (keepSecureSettings == null) {
+      throw PluginInstallDeclinedException(candidate.id);
+    }
+    return PluginReplacementDecision(
+      approvedPermissions: added.toSet(),
+      clearAllSettings: replacement.requiresSettingsReset,
+      onSecureSettingsCleared: removed.addAll,
+      keepSecureSettings:
+          choosesSecureSettings && !replacement.requiresSettingsReset
+          ? keepSecureSettings
+          : null,
+    );
+  }
+
+  List<Widget> _replacementActions(
+    BuildContext context, {
+    required String approve,
+    required bool choosesSecureSettings,
+  }) => [
+    TextButton(
+      onPressed: () => Navigator.of(context).pop(),
+      child: const Text('Cancel'),
+    ),
+    if (choosesSecureSettings) ...[
+      TextButton(
+        key: const Key('clear-secure-settings'),
+        onPressed: () => Navigator.of(context).pop(false),
+        child: Text('$approve, clear passwords'),
+      ),
+      TextButton(
+        key: const Key('keep-secure-settings'),
+        onPressed: () => Navigator.of(context).pop(true),
+        child: Text('$approve, keep passwords'),
+      ),
+    ] else
+      TextButton(
+        key: const Key('approve-plugin-replacement'),
+        onPressed: () => Navigator.of(context).pop(false),
+        child: Text(approve),
+      ),
+  ];
 
   Future<void> _confirmRemovePlugin(
     BuildContext context,
@@ -1355,6 +1697,21 @@ class _PluginsSettingsViewState extends State<PluginsSettingsView> {
       SnackBar(
         content: Text(message),
         backgroundColor: isError ? Colors.red : null,
+      ),
+    );
+  }
+}
+
+class _SecureSettingsChoiceNote extends StatelessWidget {
+  const _SecureSettingsChoiceNote();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Padding(
+      padding: EdgeInsets.only(top: 8),
+      child: Text(
+        'The plugin holds stored passwords or tokens. Keep them for the new '
+        'version, or clear them and set the plugin up again.',
       ),
     );
   }

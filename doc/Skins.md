@@ -57,7 +57,27 @@ The **Streamline Project** is a reference implementation:
 - **WebSocket API**: Port 8080 - Real-time state updates, shot telemetry
 - **API Documentation**: Port 4001 - Interactive API docs (when enabled)
 
-### Embedded Skin Lifecycle
+### Listener Recovery and Embedded Skin Lifecycle
+
+On foreground resume, Decaid probes the API, stable entry redirect, and active
+skin listener. It rebinds only listeners that do not respond, reusing the
+existing API handlers and skin selection. Recovery is single-flight and bounded;
+a failed bind remains available through the skin's retry action. An intentional
+server stop or an installation with no active skin is not restarted.
+
+Each actual API, skin, entry, or alias binding has its own identity, exposed as
+an additive `x-decaid-listener-id` diagnostic header on ordinary HTTP responses.
+The value is cryptographically random and changes for every new binding; it is
+not an authentication credential, client requirement, or protection against a
+malicious local proxy. Successful WebSocket upgrades use the hijacked handshake
+path and do not carry this marker; existing WebSocket behavior is unchanged.
+Recovery requires the exact retained-listener value in addition to the existing
+status, content-type, and redirect checks, so an unrelated or replacement server
+cannot claim ownership by returning the same response shape. The marker is not
+listed in the API's CORS-exposed headers. If an assigned skin port is occupied,
+Decaid keeps the occupied port rejected and serves the skin on its existing
+temporary-port fallback; occupied API or entry ports produce the existing
+bounded actionable recovery failure.
 
 On Android and iOS, Decaid pauses the embedded WebView while the app is
 backgrounded. After ten minutes in the background, it unloads the page and
@@ -66,6 +86,58 @@ this reload should be persisted through the Decaid API or browser storage.
 
 On Android, Decaid disables the WebView's native overscroll effect without
 disabling ordinary page scrolling.
+
+### App Lifecycle Events
+
+Skins observe workflow and WebUI server lifecycle changes on the read-only
+`/ws/v1/app/events` WebSocket (port 8080). It is the supported alternative to
+polling the workflow or guessing when the entry redirect is ready. Nothing the
+skin sends is dispatched: the socket cannot switch skins, reload a WebView or
+change app state.
+
+Every frame is one versioned envelope
+(`version`, `id`, `event`, `timestamp`, optional `data`).
+
+- `workflow.snapshot` — sent once per subscription with the complete current
+  workflow and its `revision`, so a skin needs no extra REST request to render
+  current state.
+- `workflow.updated` — sent after every committed revision from any source,
+  carrying the same `revision` and complete `workflow` JSON.
+- `webui.server.ready` — sent after the active skin HTTP listener and the entry
+  redirect actually serve, with the serving `port` and, when the served
+  directory has a known public ID, `skinId`.
+  It does **not** mean the embedded WebView adopted that port; no native SkinView
+  readiness event exists.
+- `webui.server.stopped` — sent after the previously serving skin listener
+  actually closed, with its `port` and, when known, `skinId`. It follows an
+  explicit stop, an intentional replacement (before the new
+  `webui.server.ready`), and confirmed closure during recovery, even when the
+  replacement reuses the same port. A failed replacement reports no readiness;
+  retries do not repeat the previous shutdown. Entry-only repairs emit no skin
+  lifecycle events. An attempt that never served reports no stop.
+
+```javascript
+const events = new WebSocket(`ws://${location.hostname}:8080/ws/v1/app/events`);
+events.onmessage = (message) => {
+  const frame = JSON.parse(message.data);
+  if (frame.event === 'workflow.snapshot' || frame.event === 'workflow.updated') {
+    renderWorkflow(frame.data.workflow, frame.data.revision);
+  } else if (frame.event === 'webui.server.ready') {
+    noteServingPort(frame.data.port, frame.data.skinId);
+  } else if (frame.event === 'webui.server.stopped') {
+    noteServerStopped(frame.data.port, frame.data.skinId);
+  }
+};
+```
+
+Delivery is best-effort live broadcast with no replay, durable history or
+exactly-once guarantee. On reconnect, take the new `workflow.snapshot` as
+authoritative and ignore any assumption about occurrences you missed; revisions
+are process-local and restart from that snapshot. Apply `workflow.updated`
+frames in the order received (revisions increase), and tolerate unknown event
+names, unknown `data` fields and absent optional fields — the catalogue grows by
+additive events without an envelope version bump. Plugin event permissions and
+other WebSocket channels are unaffected.
 
 WebView pause/resume and timer bridge failures are awaited and logged without
 terminating the view; unsupported methods are skipped. Timer operations are
@@ -106,8 +178,9 @@ origin; Decaid cancels that navigation and performs the switch itself. Decaid
 accepts the request only from the active embedded `SkinView`'s top-level page on
 the port it is currently serving: subframes, a page left over from an earlier
 port, other origins and external browsers are rejected, and
-`window.__DECENT_HOST__` alone does not authorise it. Only an installed skin ID
-is accepted; URLs, paths and remote hosts are not.
+`window.__DECENT_HOST__` alone does not authorise it. Only an installed skin's
+exact installation id is accepted; URLs, paths, remote hosts and manifest ids
+are not.
 
 The nonce closes the one gap `isForMainFrame` leaves: that flag describes the
 navigation's target frame, so a cross-origin subframe — a plugin iframe, for
@@ -144,6 +217,70 @@ server stop and start endpoints) and then open the stable entry point on port
 (and none by default); see
 [Managing Plugins and Skins from a Skin](#managing-plugins-and-skins-from-a-skin).
 
+### Publishing a Shot from a Skin
+
+A shot that `shot-upload.reaplugin` uploaded is still private to the owner's
+Decent account. To make it public on decentespresso.com, call
+`window.decentApp.shareShot(serial, shotId)` from `/__decent/skin-api.js`:
+
+```javascript
+const publicShotUrl =
+  /^https:\/\/decentespresso\.com\/shot\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/(?!\.{1,2}$)(?!.*\.\.)[A-Za-z0-9_.:-]{1,128}$/;
+if (window.decentApp?.shareShot) {
+  const { status, body } = await window.decentApp.shareShot(serial, shotId);
+  if (
+    status === 200 &&
+    body?.shared === true &&
+    typeof body.url === 'string' &&
+    publicShotUrl.test(body.url)
+  ) {
+    showLink(body.url);
+  } else if (status === 404 && body?.code === 'shot_not_found') {
+    showMissingShot();
+  } else if (status === 404 || status === 405) {
+    showUnsupportedEndpoint();
+  } else if (status === 502 && body?.code === 'outcome_unknown') {
+    showOutcomeUnknown(); // the shot may already be public; do not retry
+  } else {
+    showError(status, body);
+  }
+} else {
+  showUnsupportedEndpoint(); // older Decaid without shareShot
+}
+```
+
+It posts through the native WebView bridge when the skin runs inside the
+embedded `SkinView`, and falls back to `POST /api/v1/account/shots/share` on
+port 8080 with the page's skin token outside it. Decaid then shows a native
+confirmation that names the skin and the shot and warns that the shot becomes
+public. Only the embedded bridge can offer **Always allow**: the native host
+verifies the live main frame and the installed skin there, without trusting
+any page-supplied header or nonce. After that, later calls from this skin
+installation publish without a prompt until the grant is revoked on the
+Decent Account page, the skin is removed or replaced, or the account is
+unlinked or replaced. The HTTP route is confirmation-only, so a browser that
+loads the skin always gets a confirmation for every shot. Windows, Linux,
+Android WebViews without `WEB_MESSAGE_LISTENER` and local packages without
+host metadata cannot use the bridge's persistent permission and are also
+confirmation-only.
+
+Statuses to handle: `403 denied` (user declined or the prompt expired),
+`429 busy` (another confirmation is open, or the user just declined; wait and
+let the user retry), `404 shot_not_found` (not uploaded; Decaid does not
+upload it for you), `409 authorization_changed` (account, session,
+installation or grant changed; nothing was published, ask the user to retry),
+`412 account_not_linked`, `503 confirmation_unavailable` (headless), and
+`502 outcome_unknown` (publication may have succeeded; the shot may already
+be public, so explain that and do not retry automatically). A 200 always has
+`shared: true` and a validated public URL; display a link only for that
+success shape. The full list is in `assets/api/rest_v1.yml`.
+
+Distinguish a missing shot (`404 shot_not_found`) from an unsupported
+endpoint: Decaid versions without this feature have no `shareShot` and answer
+plain `404` without that code, or `405`, for the route. Treat those as "not
+supported". Do not fall back to the account proxy: its skin token is read-only
+and cannot publish.
+
 ### Managing Plugins and Skins from a Skin
 
 The REST routes that install, replace, configure, enable, disable or remove
@@ -157,7 +294,8 @@ the API stays unauthenticated in both modes. The full list is in
 There is no loopback or update-check exception in either mode: with protection
 ON, `POST /api/v1/webui/skins/update` and `POST /api/v1/plugins/update` need the
 same credential as the other management routes, and the
-`automaticUpdateCheck` setting only governs the app's own scheduled checks.
+`automaticUpdateCheck` setting only governs the app's own scheduled checks
+(app, skin, plugin and firmware metadata checks) and never a manual call.
 
 A skin page's management calls are also checked against its browser `Origin`,
 in both modes and before any handler work. The trusted skin origin is the live
@@ -171,12 +309,16 @@ only from a request whose socket peer is the device itself — loopback or one
 of its current addresses — so a page on another computer cannot borrow the name
 even with a valid token. `Origin: null`, `https`, a hostname, another
 device's address and a malformed value are refused with `403` and
-`{"error":"Extension management is not allowed from this browser origin"}`,
-whether or not the page sends a token, and the refusal applies to the same
-routes and body-gated keys as everywhere else; see
-[Browser origins](Api.md#browser-origins). Requests that carry no `Origin`
-header, such as the skin's own asset and `GET` requests and non-browser
-clients, are unaffected.
+`{"error":"This API does not accept requests from this browser origin"}`,
+whether or not the page sends a token, on every API route; see
+[Browser origins](Api.md#browser-origins). A skin's own same-origin asset and
+`GET` requests carry no `Origin` and pass, and non-browser clients are
+unaffected. A skin is trusted with full API control, so a cross-site scripting
+flaw in a skin is equivalent to API control: do not render untrusted HTML.
+Skin pages are served with `Content-Security-Policy: frame-ancestors 'self'`,
+so only the skin itself can frame them; a skin may still embed a plugin's `ui`
+page from the API port on the same host (see
+[Browser origins](Api.md#browser-origins)).
 
 Skins get no implicit management authority. The account-proxy token Decaid
 injects into served skin pages has only the `account:proxy` scope, and the
@@ -224,8 +366,44 @@ await manage('/api/v1/plugins/my.reaplugin/enable', { method: 'POST' });
 The responses while protection is ON are 401 `{"error":"Missing or malformed
 bearer token"}`, 401 `{"error":"Invalid token"}` for an unknown or revoked
 token, and 403 `{"error":"Token is not scoped for extensions:manage"}` for a
-token of another scope. HTTP bearer tokens are not confidential on the LAN; use
-a trusted network until Decaid has an HTTPS listener (#925).
+token of another scope. Each body also has a `remedy` string naming the token
+or setting that fixes it; a skin can show it to the user as is. HTTP bearer
+tokens are not confidential on the LAN; use a trusted network until Decaid has
+an HTTPS listener (#925).
+
+### Bundled skins in protected mode
+
+With protection OFF (compatibility mode, the default) the bundled skins work as
+before. With protection ON, these requests need an `extensions:manage` token:
+the raw machine socket (`/ws/v1/machine/raw`), firmware upload, apply and
+cancel, calibration and scale-calibration writes, advanced machine settings,
+machine settings reset, and a `push` or `two_way` `POST /api/v1/data/sync`.
+Decaid does not give a skin such a token: the one it injects into skin pages
+has only `account:proxy`. Screens of streamline-js, insight-js, Beanie,
+WorkFlow-Skin, NSX and passione that use these routes therefore get 401 and
+change nothing; the rest of each skin keeps working.
+
+To use those screens, pick one of:
+
+- **Do it natively, where Decaid has a screen.** **Advanced > Debug view**,
+  then the machine: **Calibration** (flow, pressure, temperature) and
+  **Firmware Update**. These call the machine in-process and need no token in
+  either mode. Advanced machine settings, scale calibration, machine settings
+  reset, the raw socket and sync have no native screen.
+- **Turn protected mode off for the change.** In **Settings > Security**, switch
+  off **Require authorization for extension management**, make the change in
+  the skin, and switch it back on. The setting is read on every request, so no
+  restart is needed. While it is off, any client on the network can use these
+  routes and manage extensions.
+- **Give the skin a token**, if the skin asks for one as described above.
+  Create it under **Settings > Security > API tokens** with **Manage plugins
+  and skins**. A skin that does not ask for a token cannot send one.
+
+Settings > Security is a native screen. It stays reachable when the API or a
+skin refuses a request: leave the skin with the system back gesture (Android),
+the edge swipe (iOS), **View > Back to Dashboard** (macOS) or the window menu's
+**Back to Dashboard** (Windows), then **Settings > Security**. None of these
+steps goes through the API or the skin.
 
 ### Live Camera Access on Android, iOS and macOS
 
@@ -345,9 +523,26 @@ its own scaling and should size its text itself.
 ### Skin Origins and Browser Storage
 
 Each installed skin is served from its own **stable origin** — a port derived
-from the skin's identity and remembered across restarts. Persistent browser
-storage is keyed by origin, so `localStorage` and IndexedDB written by a skin
-are still there the next time the app starts.
+from the skin's installation id and remembered across restarts. Persistent
+browser storage is keyed by origin, so `localStorage` and IndexedDB written by
+a skin are still there the next time the app starts.
+
+Installation isolation is not browser-storage isolation. Two installations that
+declare the same manifest id from different distribution sources have different
+installation ids and therefore separate stable origins; installing a fork does
+not share, copy, migrate or clear the original's browser storage. Existing
+installations keep their remembered ports and stored browser state; the storage
+policy and WebView origins are unchanged.
+
+When a legacy folder alias and the canonical folder of the same installation
+both exist, Decaid serves the canonical folder (the folder named exactly after
+the installation id) and leaves the legacy folder untouched. If the canonical
+folder has no remembered port, Decaid transfers the remembered port from that
+same installation's legacy alias to it. A same-manifest fork is a different
+installation and never inherits another installation's port. The current skin
+files therefore remain on the old browser origin; browser storage is not copied
+or cleared. An already remembered canonical port takes precedence, and an
+occupied port still uses the temporary-origin fallback below.
 
 `sessionStorage` is not covered by that guarantee. It is scoped to a page
 session, so it is cleared when the page is unloaded — including the background
@@ -361,19 +556,27 @@ skin never lands on the entry point, the local listener or the REST API.
 It redirects without caching to the selected skin's origin, and bookmarking it
 is the recommended way back to the WebUI.
 
+Both the entry point and an inactive skin's redirect alias accept a device
+address, `localhost`, or an admitted hostname (`.local`, the device's own name
+or an `allowedHostNames` entry). They answer with `307 Temporary Redirect` and
+`Cache-Control: no-store`, preserving the request's path and query; a device
+address or `localhost` keeps its host. An admitted hostname that resolves to
+this device, or that the device cannot resolve at all, redirects to a safe
+numeric device address when one can be selected; a resolved device hostname
+keeps its host when none can, while an unresolvable one with no safe numeric
+fallback gets plain `404`. A hostname that resolves only to other addresses or
+a non-device numeric address gets `404`; a name that is not admitted gets `403`.
+
 **A bookmark to a skin's own port still works.** While a skin is not active,
-its assigned port keeps a lightweight listener that answers requests for a
-device address, or a hostname that resolves to one, with
-`307 Temporary Redirect` and `Cache-Control: no-store` to the entry point,
-preserving the request's host, path and query and changing only the port. Any
-other host gets the same plain 404 the entry point returns. A
-bookmark created after the entry point redirected you to a skin therefore
-recovers on whatever skin is active now, instead of failing with a connection
-error. That listener returns nothing but the redirect: no skin files, no
-injected `skin-api.js`, no account-proxy token metadata, and its origin is not
-added to the account-proxy allowlist. It exists only while Decaid can bind the
-port; if another process holds it, the redirect is absent and Decaid keeps
-serving, so the entry point stays the reliable bookmark.
+its assigned port keeps a lightweight listener that redirects to the entry
+point using the policy above. A bookmark created after the entry point
+redirected you to a skin therefore recovers on whatever skin is active now,
+instead of failing with a connection error. That listener returns nothing but
+the redirect: no skin files, no injected `skin-api.js`, no account-proxy token
+metadata, and its origin is not added to the account-proxy allowlist. It exists
+only while Decaid can bind the port; if another process holds it, the redirect
+is absent and Decaid keeps serving, so the entry point stays the reliable
+bookmark.
 
 **The fallback, and what it costs.** If a skin's assigned port cannot be bound
 — another process holds it — Decaid retries briefly, then falls back to a
@@ -395,6 +598,121 @@ post from them. See [Browser origins](Api.md#browser-origins).
 A skin that must not lose state across such a run should persist it through the
 Decaid API rather than browser storage. The KV endpoints are unaffected by
 origin, because that data lives in the app.
+
+### Read-only Clean Bundled Source Observation
+
+`WebUIStorage.qualifyCleanBundledSkinSource` is an opt-in internal query with
+no production caller. It compares the exact selected managed package's complete
+file paths and bytes with one unique build-bundled ZIP. Modified, custom or
+updated packages without an exact clean bundled match reject; their normal
+installation and serving behavior is unchanged. Unreadable or uncertain sources,
+unsafe paths, links and over-budget packages reject rather than select a fallback.
+
+The installed package is inspected as files and directories only: each managed
+entry is classified with a non-following filesystem entity check, so a FIFO,
+socket or other special entry rejects instead of being read as a regular file,
+and the same check is repeated at each file read boundary. Archive identity is
+read only from a normalized package-root manifest, never from a nested one, so a
+manifest the installer would not read cannot qualify a package. Archive entry
+kinds follow the installer's own rule, in which a directory is an entry whose
+name ends with a slash; a contradictory Unix mode, a directory entry whose local
+and central headers disagree, or a directory entry that declares a payload
+rejects. That reconciliation covers every entry, including the single top-level
+folder that is treated as a prefix rather than package content, so a wrapper
+directory cannot qualify the package while describing a different root or a
+payload of its own.
+
+Qualification is content correspondence at observation time, not installation
+origin, durable package preservation, personal-state cleanup or reset eligibility.
+The managed root must be trusted; reads are not atomic against concurrent swaps,
+so an entity check and the following open can still straddle a swap. A future
+guarded operation must quiesce the package, revalidate and independently preserve
+the clean source. Destructive new-owner reset remains disabled. See the
+[Slice 4 design](plans/archive/1259-new-owner-reset/slice-4-clean-skin-source.md)
+for limits and remaining prerequisites.
+
+### In-memory Bundled Source Reacquisition
+
+`WebUIStorage.acquireCleanBundledSkinSource` is an opt-in internal operation
+that re-reads one exact listed bundled asset key for the retained skin ID,
+without consulting an installed package. It validates the declared identity, safe archive layout, complete file
+sizes/checksums and a nonempty entrypoint, and returns a defensive in-memory ZIP
+snapshot or an explicit rejection. Asset filenames are not skin identities;
+another key with the same declared identity is not a fallback. No production
+caller, installation or destructive-reset authority is added.
+
+This is current-build availability and structural consistency only, not
+authenticity, historical byte equality, durable escrow or a guarantee across
+upgrades. Existing custom skins and ordinary installation/serving behavior are
+unchanged. Clean-source reading shares the installer's nullable-string validation
+for known manifest fields and reconciles decoder-provided data-descriptor CRC and
+sizes with central metadata before qualification/acquisition. Descriptor rejection
+tests use inert metadata; a valid descriptor package exercises the real installer
+and reader. No malformed descriptor archive is used for negative coverage.
+See the [Slice 6 design](plans/archive/1259-new-owner-reset/slice-6-bundled-source-reacquisition.md)
+for the inactive boundary and remaining prerequisites.
+
+### Isolated Retained Package Readback
+
+The existing recovery file-storage owner now has opt-in fixed-slot snapshot
+write/read operations for a successful acquired package up to 32 MiB. They use
+an explicitly supplied, already owned recovery directory, preserve conflicting
+or interrupted evidence, verify identical retries, and return defensive bytes
+only after bounded length/SHA-256 checks against a supplied expected handle.
+Staging must be absent before publication can report success. No production
+caller or journal binding is added; v1/v2 and normal installation are unchanged.
+
+Disposable fresh-reader tests carry the expected handle independently and install
+and resolve returned bytes through normal owners without the old build bundle.
+This is not autonomous restart recovery, authenticity of caller-supplied identity
+labels, cross-upgrade trust, directory durability, power-loss proof or final
+escrow. A serialized caller must already own the root; hostile/concurrent path
+swaps are not covered. Interrupted staging deliberately blocks retries until an
+explicit recovery policy exists; no automatic cleanup is provided. Destructive
+reset remains disabled. See the
+[Slice 7 design](plans/archive/1259-new-owner-reset/slice-7-retained-package-snapshot.md).
+
+### Journal-bound Retained Package Readback
+
+The existing recovery file-store owner can opt in to a distinct strict v3
+`retentionPrepared` envelope in the fixed journal slot. It records the complete
+v2 retained selection and acquisition-derived package length/SHA-256, with
+matching skin ID and bundled asset key. A new reader supplied only the owned
+recovery root reconstructs that evidence and bounded-verifies the snapshot;
+it does not need a carried handle or the old bundle. Synthetic integration
+uses the normal installer and managed selected-skin resolver on returned bytes.
+
+This path has no production caller. Ordinary v1/v2 readers reject the envelope,
+so existing admission is uncertain; no startup code or reset state changes.
+Package bytes precede the envelope, so a slot-only interruption has no marker
+and does not block ordinary startup. Exact retries are read-only and refuse
+missing/changed bytes or either staging name; no cleanup or fallback occurs.
+Consistency is not authenticity, authority, cross-upgrade trust, native durability
+or destructive-reset readiness. See the
+[Slice 8 design](plans/archive/1259-new-owner-reset/slice-8-journal-bound-snapshot.md).
+
+### Managed Skin Release Mirrors
+
+Managed Streamline.js releases use the fixed Decaid mirror when its fresh,
+successfully reconciled metadata matches the requested stable or beta release.
+Discovery validates the canonical repository, tag, asset, publication data, size
+and SHA-256 before any archive is downloaded, so routine discovery does not call
+the GitHub API. Invalid, stale or unavailable metadata uses the existing bounded
+GitHub release discovery and credential/rate-limit behavior. An eligible artifact
+may follow only its exact immutable GitHub release asset and GitHub delivery hosts;
+mirror requests never carry account credentials or cookies. Size and digest
+failures discard untrusted bytes and leave the installed skin unchanged. Custom
+assets, branches, arbitrary URLs, unlisted repositories and disabled sources keep
+their direct existing paths.
+
+Freshness requires `sync_status: ok` and `last_successful_sync_at` within two
+hours, allowing at most five minutes of future clock skew. Neither `generated_at`
+nor an HTTP 304 can refresh that evidence. Metadata requests have a 15-second
+total deadline; artifact attempts have a 30-second header timeout and a
+60-second total deadline, including redirects and body delivery. A slow stream
+cannot extend these deadlines. Ordinary transfer failure may retry only the same
+immutable GitHub tag and asset with the original size and digest requirements;
+integrity failures do not retry and report that the package was discarded.
 
 ### Offline Operation
 
@@ -486,8 +804,10 @@ Diagnostic builds (`--dart-define=diagnostics=true`) bundle the temporary
 `ble-reconnect-diagnostics` skin. It samples `/api/v1/diagnostics/ble`, listens
 to `/ws/v1/devices` and `/ws/v1/machine/snapshot`, guides the sleep and
 scale-power sequence, and exports a timestamped JSON report. The diagnostics
-endpoint is read-only; discovery probes are explicit calls to
-`/api/v1/devices/scan?connect=false` or `connect=true`.
+endpoint is read-only; discovery probes are explicit
+`POST /api/v1/devices/scan?connect=false` or `connect=true` calls. The harness
+folder is only seeded when no recorded source reserves that skin id, so a
+diagnostic build cannot fill or claim an installation it does not own.
 
 ## Core API Endpoints
 
@@ -520,8 +840,14 @@ Returns all discovered devices with their connection states.
 
 #### Scan for Devices
 ```http
-GET /api/v1/devices/scan
+POST /api/v1/devices/scan
 ```
+
+The `GET` form still works but is deprecated: a page on another site can
+trigger it blind, so in protected mode it needs an `extensions:manage` token
+unless the request comes from one of the device's own pages (see
+[Side-effecting GET routes](Api.md#side-effecting-get-routes)). Skins should
+send `POST`; it takes the same query parameters.
 
 Triggers a scan-first connection cycle. With the default `connect=true`, Decaid preserves connected devices and automatically fills only missing machine and scale slots. Preferred devices connect without prompting when found; missing preferred devices or multiple candidates produce machine-first, then scale ambiguity on `ws/v1/devices`. Set `connect=false` for discovery only. Use `quick=true` to return immediately without waiting for scan results.
 
@@ -565,6 +891,44 @@ managed firmware updates. `updateAvailable: false` does not necessarily mean
 while `model_incompatible` and eligibility status `unknown` describe different
 states that should not be presented as current.
 
+#### Online Firmware Release Check
+```http
+POST /api/v1/machine/firmware/check
+Content-Type: application/json
+
+{"machineFamily": "de1", "channel": "stable"}
+```
+
+Ask the host to run one manual metadata check of the published firmware release
+stream. This is a separate, additive call: the bundled catalog above is
+unchanged, no machine connection is required, and nothing is downloaded,
+installed or scheduled. Send `machineFamily` (`de1` or `bengle`); `channel`
+(`stable` or `nightly`) defaults to `stable` only when omitted, so a nightly
+stream is only ever checked when it is asked for explicitly.
+
+Read `status`, not the HTTP code: `available` and `none_published` are complete
+answers about the stream, while `incomplete`, `unavailable` and `failed` are
+not and must never be shown as current. `reason` distinguishes a rate limit
+(with `retryAt`), an unavailable source, a rejected newest release
+(`selected_release_malformed`, with no older release substituted) and a source
+this host has not configured (`discovery_unconfigured`). `candidate` is the
+observed release's immutable identity. It carries no download URL and says
+nothing about install permission, the installed build, or the active firmware.
+`staleEvidence` is older evidence attached to a check that did not complete and
+is never current.
+
+The host may also check this source on its own: at startup and on app resume it
+checks the DE1 stable stream at most once per 24 hours, following the
+`automaticUpdateCheck` setting, and it never downloads or installs a firmware
+package and never writes to a machine (it only keeps its own metadata evidence
+locally). This does not pre-empt manual checks. Standard Decaid accepts only the
+supported DE1 metadata profile. A selected release outside that profile
+(including Bengle) returns `failed` with `selected_release_malformed`.
+
+Standard Decaid exposes this metadata check to skins, but does not support
+installing published firmware through REST. For Bengle, use the native
+[Machine Debug firmware controls](DeviceManagement.md#install-published-bengle-firmware).
+
 #### Get Machine State
 ```http
 GET /api/v1/machine/state
@@ -593,42 +957,34 @@ Returns current machine state snapshot.
 }
 ```
 
-**Machine States:**
-- `idle` - Machine ready
-- `booting` - Starting up
-- `sleeping` - Power saving mode
-- `heating` - Warming up
-- `preheating` - Preparing for shot
-- `espresso` - Brewing espresso
-- `hotWater` - Dispensing hot water
-- `flush` - Flushing group
-- `steam` - Steaming mode
-- `steamRinse` - Cleaning steam wand
-- `cleaning` - Cleaning cycle
-- `descaling` - Descaling cycle
-- `needsWater` - Water tank empty
-- `error` - Error state
+**Machine States and Substates:**
 
-**Machine Substates:**
-- `idle` - Idle
-- `preparingForShot` - Pre-shot preparation
-- `preinfusion` - Pre-infusion phase
-- `pouring` - Extracting espresso
-- `pouringDone` - Shot complete
-- `cleaningStart` - Starting cleaning
-- `cleaingGroup` - Cleaning group head
-- `cleanSoaking` - Soaking during clean
-- `cleaningSteam` - Steam cleaning
-- `pausedSteam` - Steam paused between pours
-- `puffing` - Steam purge after steam stops
-- `refillStopped` - Refill kit has given up; reports with the `needsWater` state
+The complete `MachineState` and `MachineSubstate` value sets are defined by the
+authoritative API specifications: [`assets/api/rest_v1.yml`](../assets/api/rest_v1.yml)
+for REST and [`assets/api/websocket_v1.yml`](../assets/api/websocket_v1.yml)
+for the WebSocket snapshot. Regenerate clients from the current specifications;
+regenerated clients may expose corrected enum members, such as `cleaningGroup`,
+`schedIdle` and the `error*` substates, and no `transportMode` in the WebSocket
+specification. Existing serialized payloads are unchanged.
+
+Useful semantics:
+- `pausedSteam` and `puffing` report as themselves during steam pauses and the
+  post-steam purge after steam stops on time or on milk temperature.
+- `refillStopped` reports with the `needsWater` state when the refill kit has
+  given up.
+- `pistonPurge` and the `purge*` substates describe piston-purge recovery on
+  machines that support it.
 
 #### Request State Change
 ```http
 PUT /api/v1/machine/state/{newState}
 ```
 
-Request a machine state change. Valid states: `idle`, `sleeping`, `espresso`, `steam`, `hotWater`, `flush`.
+Request a machine state change, for example `idle`, `sleeping`, `espresso`,
+`steam`, `hotWater` or `flush`. The `MachineState` schema lists the serialized
+state values; requesting one still depends on the connected machine and
+firmware, so a documented state is not guaranteed to be requestable on every
+machine or firmware version.
 
 **Example:**
 ```javascript
@@ -3324,7 +3680,7 @@ Here's a complete minimal skin implementation:
 
 ### Scale Not Responding
 - Check scale is connected: `GET /api/v1/devices`
-- Scan and reconnect a missing scale: `GET /api/v1/devices/scan`
+- Scan and reconnect a missing scale: `POST /api/v1/devices/scan`
 - If alternatives produce ambiguity, connect the selected scale: `PUT /api/v1/devices/connect` with `{"deviceId":"..."}`
 - Check scale battery level via scale snapshot stream
 
@@ -3369,10 +3725,330 @@ ApplicationDocuments/
     │   ├── _next/            # Next.js example
     │   └── ...
     ├── another-skin/
-    └── .rea_metadata.json    # Version tracking (managed by REA)
+    ├── .rea_metadata.json    # Version and source tracking (managed by REA)
+    ├── .bundled_asset_registry.json  # Skins installed from the bundled assets
+    ├── .installation_id_reservations.json # Retired installation id ownership
+    └── .detached_recovery.json       # Manual recovery proof for a detached legacy skin
 ```
 
-> **Skin id restrictions:** A skin's id (from `skin-manifest.json`, `manifest.json`, or the install folder name) becomes a directory name under `web-ui/`, so it must be a single safe filesystem path component: no `/` or `\` separators, no `.` or `..`, no leading drive letter or NUL byte, and no Windows-reserved characters. Unsafe ids are rejected with a clear error and the skin is not installed.
+> **Skin id restrictions:** A skin's declared manifest id and every installation id (the folder name under `web-ui/`) must each be a single safe filesystem path component: no `/` or `\` separators, no `.` or `..`, no leading drive letter or NUL byte, and no Windows-reserved characters. Unsafe ids are rejected with a clear error and the skin is not installed. Historical installations keep their existing id; every new user copy receives a collision-safe source-qualified or independent local installation id instead of reusing the bare manifest id or overwriting an existing directory.
+
+Installed copies are keyed by their installation id, which is their directory
+name, so two copies may declare the same manifest id while coexisting. If
+legacy untracked folders declare the same manifest id without installation
+metadata, the folder whose name equals that manifest id takes precedence,
+regardless of discovery order. A legacy-only installation still works. Decaid
+does not remove the other folders as part of discovery or origin preservation.
+
+#### One skin per distribution source
+
+Each GitHub distribution source identifies exactly one skin:
+
+- **GitHub release repository**: one skin per `owner/repository`. Release tags,
+  asset names and prerelease selection do **not** create separate identities,
+  so every release of a repository must ship the same skin id.
+- **GitHub branch**: one skin per `owner/repository@branch`. Different branches
+  of one repository may provide different skins, so a second skin needs its own
+  repository or its own branch.
+
+Owner and repository names are compared case-insensitively; branch names are
+compared exactly. A source keeps its identity across the representations
+Decaid records: `github_release:owner/repo@tag`,
+`github_branch:owner/repo@branch` and the
+`https://github.com/owner/repo/archive/refs/heads/branch.zip` archive URL all
+resolve to the same source, so a hand-installed skin and a remotely bundled
+copy of the same source are never two skins.
+
+A package whose manifest declares a skin id other than the one already bound to
+its source is rejected, and a source that existing metadata associates with
+more than one installed skin is reported as a conflict instead of picking one
+of them. Rejection leaves the installed files, settings, default skin selection
+and source metadata unchanged, and the error names the source, the expected
+skin id, the received skin id and how to recover: remove the extra skin and
+install it again from its own repository or branch. Multiple release streams in
+one repository are not supported.
+
+#### Configured skin identity
+
+Every remote source in `skin_sources.json` declares the skin it provides:
+
+```json
+{ "type": "github_release", "repo": "NilsBruch/NSX", "skinId": "NSX-skin" }
+```
+
+The configured id is the identity of that source regardless of which release is
+latest, of the release tag or asset name, of repository casing and of the order
+in which skins were installed. A package from that source that declares any
+other skin id is rejected before installed files are replaced, including when
+the configured skin is not installed at all yet.
+
+Each configured id is the `id` the skin declares in the root manifest of its
+published release asset, read from the asset itself (`unzip -p <asset>
+manifest.json` or `skin-manifest.json`), not from the repository name, the asset
+file name, the release tag or the display name. Release tags and asset names
+are shown only to identify the inspected asset; Decaid never derives an
+identity from them, and a tag is not assumed to equal the manifest version.
+
+| Repository | Release | Asset | SHA256 | Manifest id |
+| --- | --- | --- | --- | --- |
+| `decentespresso/streamline-js` | <https://github.com/decentespresso/streamline-js/releases/tag/v0.2.35> | `streamline.js-v0.2.35.zip` | `a120fbbdec3551db959b40a8ccd441c1f2c2b19d65536fa7e2206659e07ee544` | `streamline.js` |
+| `decentespresso/passione` | <https://github.com/decentespresso/passione/releases/tag/v0.9.7> | `passione-v0.9.7.zip` | `33a5eca875e69a265ad61c6501b12c3fdbfdcc25463bc670db719182080db8c8` | `passione` |
+| `rotium/OverDose` | <https://github.com/rotium/OverDose/releases/tag/v0.0.13> | `overdose-v0.0.13.zip` | `c713362e78b9744dfaef493b7f1d751d0daefb992b8dacaf61ecac465df92f21` | `overdose` |
+| `giladger/Beanie` | <https://github.com/giladger/Beanie/releases/tag/v0.3.13> | `beanie-v0.3.13.zip` | `a23bb43b5f91d9e7f0bbf8a36783b6dd36646f9443d3ea0f6ae49a69575b0a1d` | `beanie` |
+| `NilsBruch/NSX` | <https://github.com/NilsBruch/NSX/releases/tag/v0.4.4> | `NSX-v0.4.4.zip` | `51e0f33207d8a43344d746aa42ee8b7dbc5bb86d7423900abf532926f03e36b5` | `NSX-skin` |
+| `Sabotage1/WorkFlow-Skin` | <https://github.com/Sabotage1/WorkFlow-Skin/releases/tag/v0.6.12> | `workflow-skin.zip` | `0bfdc5946aa95ebedc5d877a0d648bd76580e5a43513f3dff18fc38b29f288b0` | `workflow-skin` |
+| `decentespresso/insight-js` | <https://github.com/decentespresso/insight-js/releases/tag/v0.2.7> | `insight-v0.2.7.zip` | `31d49bde0a3152643b3a4aa44cb35a64a92c1e82a926b8f328d7dde058ff2dba` | `insight` |
+
+Retrieval: `GET https://api.github.com/repos/<repo>/releases/latest` selected
+each asset, the `.zip` asset was downloaded once and hashed with `sha256sum`,
+and its root manifest was printed with `unzip -p`. Observed on 2026-12-03. The
+asset contents were inspected only for that root manifest; nothing was
+extracted or executed. `skin_sources.json` stays the single definition of a
+configured source; no second identity catalog exists.
+
+At startup, Decaid moves Passione's previous GitHub release binding to
+`decentespresso/passione` before checking for duplicate bindings. It keeps
+the installed tag and files. Branch installs and other repositories are
+not redirected.
+
+#### Side-by-side skin installations
+
+A skin package declares a `manifestId`. A remote installation's logical
+identity is its distribution source plus that manifest id, and every installed
+copy has a unique, stable installation id that is also the public actionable
+`id`. Multiple distribution sources may publish skins with the same manifest id
+and coexist as independent installations: each copy owns its own files,
+directory, source metadata, version, release/branch tracking, ETag/Last-Modified
+and last-checked state, bundled classification and update results.
+
+Identity rules:
+
+- GitHub release source identity is `owner/repository`; release tags, asset
+  names, versions and prerelease selection do **not** create new installations.
+  GitHub branch identity is `owner/repository@branch`. Owner and repository are
+  case-insensitive, branch names are case-sensitive, and a repository's release
+  and branch sources are distinct. Recognized source aliases
+  (`github_release:owner/repo@tag`, `github_branch:owner/repo@branch` and the
+  `https://github.com/owner/repo/archive/refs/heads/branch.zip` archive URL)
+  resolve to the same source identity.
+- Generic remote sources use the exact tracked URL; local installations have
+  independent local identity.
+- Each GitHub distribution source is still bound to at most one manifest id and
+  one installation. A package that declares a different manifest id for an
+  already-associated source is rejected without changing its installation
+  (see [One skin per distribution source](#one-skin-per-distribution-source)).
+- Historical installation ids, directories, preferences and canonical bundled
+  reservations are preserved. Existing URLs keep addressing their original
+  installations while present; a removed or ambiguous id never resolves or
+  falls back to another fork. Every new user copy receives a bounded,
+  collision-safe, filesystem-safe source-qualified id (remote sources, derived
+  from the source and manifest identity) or an independent local id (local
+  imports), never the bare declared manifest id. Asset seeding, configured
+  bundles and the canonical publisher that repairs the packaged original keep
+  their canonical id. Retired ids stay reserved so they are not reused by
+  another source; the same source may restore a legacy id it retired. Skin
+  manifests are never rewritten and provenance is never inferred from
+  directory text.
+- Installing a same-manifest fork does not overwrite, reassign, unprotect,
+  deselect or replace the original, and does not automatically select the new
+  copy. Same-source reinstall and update target only that installation. A valid
+  cached tag or ETag never skips repair of missing or invalid files, and an
+  unrelated update failure does not stop other installations from updating.
+- Every local import creates an independent local copy and never replaces an
+  existing installation, whether protected or unprotected. The original keeps
+  its files, source record, bundled status and selection.
+
+Which installation is protected:
+
+- A skin installed from a configured remote source keeps its recorded source.
+  If its files are missing or incomplete, the record still reserves its
+  installation id: the same source can repair it, and another source cannot
+  take it over (it creates an independent copy).
+- A skin installed from the app's bundled asset archives keeps its protection
+  per installation. An asset installation records its origin in
+  `.bundled_asset_registry.json` when it is installed; an installation
+  installed by an older build without that record is recognised when its files
+  still match the bundled archive. Matching the archive is fallback evidence
+  for an unrecorded installation, so a recorded independent source wins: a
+  tracked fork whose files happen to match a bundled archive byte for byte
+  stays unbundled, removable, selected and updating from its own source. A
+  package that merely declares the id of a bundled skin is not bundled either.
+  A stale bundled classification on a package with a different recorded source
+  is not authorisation to overwrite or unprotect the other copy.
+- A bundled archive file name is not a manifest id. `bundle_skins.sh` names
+  each archive after its source repository, so `streamline.js` ships as
+  `streamline-js.zip` and `NSX-skin` as `NSX.zip`. Startup reads the declared
+  id from each archive listed in `assets/bundled_skins/manifest.json` under the
+  same bounded parsing, size and aggregate budget as clean retention, and then
+  classifies or seeds the id the archive declares instead of the file name. An
+  unrelated directory that happens to carry a repository name neither
+  suppresses seeding of the declared id nor becomes a skin id. The listed
+  archives are trusted only as a complete set, exactly as clean retention
+  refuses to qualify a source it cannot read in full: a listed archive the
+  asset bundle cannot read, one above the per-archive or aggregate budget, one
+  without a usable root manifest, or a declaration that is not a usable skin id
+  revokes declared-id classification and startup seeding for the whole manifest
+  rather than certifying the archives inspected before it. Two listed archives
+  declaring one id are ambiguous, so neither grants that id a bundled
+  classification or a startup seed.
+- Startup asset seeding never fills a skin id that a recorded source reserves.
+  When the package directory is missing but `.rea_metadata.json` still records
+  a source, the bundled asset for that id is not copied, the id is not recorded
+  as an asset installation and the record is left as it is: only that source
+  can repair or replace the installation. The same applies when a local
+  installation in another directory declares that id without a recorded
+  source: startup adds no canonical copy beside it, so the local installation
+  keeps its selection and stays unbundled and removable. An unreserved bundled
+  asset still seeds at startup, and the configured publisher of a recorded
+  asset seed still repairs it.
+- An installation with no recorded source and no bundled classification is
+  never claimed as bundled, and no distribution source adopts it
+  automatically. A normal remote install of the same manifest id creates an
+  independent copy beside it; the local installation keeps its files,
+  selection and ordinary removal. This also covers a local package in a
+  renamed directory whose manifest declares the id: the local selection is not
+  superseded by a second copy of the same id. Adoption requires an explicit
+  choice that names the exact unprotected local or detached installation.
+- A bundled classification without a recorded source (for example after the
+  metadata file was lost) is not permission to install from any source. The one
+  exception is the packaged original itself: when startup recorded its asset
+  installation, or its files match a bundled asset archive exactly, the source
+  that `skin_sources.json` configures for that skin id installs and repairs it,
+  including missing files before its first remote update, because that is how a
+  factory-seeded skin receives its first update. Every other source for that id
+  installs an independent fork; a package that merely declares the id keeps no
+  bundled protection.
+- A local file install cannot replace a bundled skin, and it cannot replace a
+  skin installed from a distribution source or another local installation: a
+  local path carries no source identity. It always creates an independent local
+  copy instead, and a local package also never fills the missing directory of a
+  recorded or bundled installation, so the recorded source keeps describing its
+  installation and repairs it itself. An existing legacy local package keeps
+  its id and files and is never overwritten by a later local import.
+
+Detached legacy bindings are recovered by an explicit manual install from the
+skin's own source, not by a startup or update check. The startup migration
+records a fingerprint of the exact installation it detaches, and that proof
+survives restarts and failed attempts until the skin is recovered or removed.
+The proof belongs to one installation, not to a skin id: it combines the
+package directory, that directory's own change timestamps and a bounded hash of
+its files. Different content in the same directory, a fresh directory holding
+identical bytes, or the same id reused anywhere else does not inherit it, and
+the successful recovery or the removal of the skin clears it. A legacy binding
+that the migration does not detach stays refused rather than being reassigned
+to another source.
+
+A replacement that fails after the installer moved the installation aside
+restores the original directory, and the proof is then rebound to that
+restored installation, because a directory rename changes its change timestamp
+without changing a single file. The proof is rebound only when the
+installation about to be replaced matched it before the replacement started,
+so a failed reinstall cannot refresh a stale proof for a directory that was
+recreated outside the app. The failed install still reports its error and
+leaves the files and the source record unchanged, and the same manual recovery
+can be retried after the failure and after a restart. Replacing the directory
+with a copy that merely carries identical bytes is not a restore: it does not
+inherit the proof and the recovery is refused.
+
+Older builds can already have removed the source association and the bundled
+marker without leaving any recovery proof. That disk state is indistinguishable
+from an unrelated local package, so Decaid keeps the installation as a usable,
+removable local copy; a normal remote install creates an independent copy and
+nothing is removed automatically. A user who wants to associate that copy with
+the other source can explicitly adopt it from the install flow (see
+[Explicit adoption](#explicit-adoption)), which preserves its id and selection.
+
+Concurrent install and update attempts that share a source or destination are
+committed one at a time: the ownership check, the installed files and the
+published source record are one critical section per destination. Competing
+same-source installs serialize and the second updates the same installation;
+competing adoptions of one target leave one owner and reject the other without
+mutation. Different sources can install same-id forks independently.
+Downloads are not serialized with each other, so unrelated sources keep
+installing in parallel.
+
+A sourced installation is not reassigned to another source in place. To switch
+sources, install the other source as an independent copy, or remove the old
+installation and install the new one. Bundled originals cannot be removed; a
+same-id fork coexists with them and stays ordinarily removable.
+
+#### Explicit adoption
+
+Local and detached skins remain usable and removable. A user may explicitly
+adopt one by installing from the correct remote source and naming that exact
+installation: the selector's GitHub Release/Branch install dialog offers an
+**Installation target** choice listing unprotected local/detached installations,
+and the REST install routes accept the optional `adoptInstallationId` field.
+
+- The target must be an exact, existing, unprotected managed local or detached
+  installation: not bundled, not associated with a source, and not reserved to
+  another bundled source.
+- The downloaded package must declare the target's manifest id, and the source
+  must not already be bound to another installation. Invalid, stale, mismatched
+  and racing requests are rejected without changing files or metadata.
+- Success preserves the target's installation id, directory and selection, and
+  commits the source association only after the installation succeeds.
+  Subsequent updates target the adopted installation in place.
+- Failure preserves the installation's files, metadata and selection. A normal
+  install never silently adopts a local skin based only on manifest id; the
+  default choice is **Install as a new copy**. Legacy Nova detached recovery
+  proof handling is preserved as the documented #1286 behavior.
+
+#### Legacy Nova installations of `NilsBruch/NSX`
+
+`NilsBruch/NSX` published two independent skins from one release repository:
+
+| Skin id | Release | Asset | SHA256 |
+| --- | --- | --- | --- |
+| `NSX-skin` | <https://github.com/NilsBruch/NSX/releases/tag/v0.4.4> | `NSX-v0.4.4.zip` | `51e0f33207d8a43344d746aa42ee8b7dbc5bb86d7423900abf532926f03e36b5` |
+| `Nova-skin` | <https://github.com/NilsBruch/NSX/releases/tag/nova-v0.2.2> | `Nova-v0.2.2.zip` | `1e59dfc390f12e4920f977ac0b96114159aeb828d01dc5c028273a678f20b2ef` |
+
+Earlier Decaid releases recorded both skins against that one release source, so
+every check downloaded an `NSX-skin` package for an installed `Nova-skin` (and
+the reverse) and the source could not update either of them. `skin_sources.json`
+now declares `NSX-skin` as the identity of that source.
+
+At startup, before any update check and without needing the network, Decaid
+detaches an installed skin that is recorded against a source whose configured
+`skinId` is a different skin. Only the source association and the
+remote-bundled marker are removed. The folder, its manifest, the default-skin
+setting and the installed skin itself are untouched, so it stays usable and
+becomes a normally removable local skin, and the source is free to provide its
+configured skin again. The correction is idempotent, applies only to sources
+that configure `skinId`, and never touches a skin that is already recorded
+against its own source, including a `Nova-skin` installed from a different
+repository.
+
+| | Before | After |
+| --- | --- | --- |
+| Installed Nova from `NilsBruch/NSX` | recorded against the NSX release source, every NSX package rejected, Nova never updates | installed locally, selectable and removable, no longer part of that source |
+| Installed NSX from `NilsBruch/NSX` | update check blocked by the extra Nova binding | installs and updates from the repository |
+| Recovering Nova | impossible without deleting it | reinstall Nova from its own repository (creating an independent copy) or explicitly adopt the detached copy; it updates again and no longer blocks NSX |
+
+Reinstalling a detached skin from another source clears its remote-bundled
+marker only after the installation succeeds, so a failed reinstall keeps the
+files, the recorded source and the removal protection it had. A manual
+reinstall that stays on a configured remote source keeps the marker.
+
+An installation that already moved to its own source before that correction
+existed keeps the marker the old release wrote. At the same startup point and
+without the network, Decaid clears that marker for a `Nova-skin` whose recorded
+source resolves to a GitHub release or branch (including a branch archive URL)
+that no remote source in `skin_sources.json` provides. Only the marker is
+removed: the recorded association stays verbatim, including its release tag or
+branch, asset name and prerelease selection, and the files, the manifest and
+the default-skin setting are untouched. Nothing else needs reinstalling, and
+the skin is then updated from its recorded source and removable again. The rule
+is idempotent, runs before updates and never clears a marker for a source that
+is still configured, for a source it cannot resolve, or for any other skin, so
+remote bundled and asset-seeded skins that are not affected keep their update
+and removal protection.
+
+Limitations: Decaid cannot publish Nova anywhere. Until Nova has its own
+distribution source the detached copy can only be updated by explicitly
+adopting it from that new source, and the NSX repository must stop shipping
+`Nova-skin` for the old source to check successfully. The corrections above do
+not depend on that upstream change.
 
 ### Cross-Skin Asset Sharing
 
@@ -3382,7 +4058,7 @@ A skin can fetch files from any other installed skin via:
 GET /api/v1/webui/skin-assets/{id}/{filepath}
 ```
 
-- `{id}` — installed skin id (see `GET /api/v1/webui/skins`).
+- `{id}` — exact installation id (see `GET /api/v1/webui/skins`).
 - `{filepath}` — path inside that skin's folder (e.g. `assets/logo.svg`, `components/widget.js`).
 
 The response is the raw file bytes; `Content-Type` is sniffed from the file. This lets a skin reuse icons, fonts, web components, or shared scripts hosted by another installed skin instead of duplicating them.
@@ -3486,43 +4162,98 @@ curl -X POST http://localhost:8080/api/v1/webui/skins/install/url \
   -d '{"url": "file:///path/to/my-skin.zip"}'
 ```
 
-**Option D: Serve Locally and Point Browser** (during development):
+**Option D: Serve Locally Through a Proxy** (during development):
 
 ```bash
-# In your Next.js project
+# In your skin project
 npm run dev
 
-# Access directly at http://localhost:3000
-# Connect to Decaid API at http://<gateway-ip>:8080
+# Open the dev server (for example http://localhost:5173); it proxies the
+# Decaid API, see below
 ```
 
 ### 3. Connect to Gateway During Development
 
-When developing locally, your skin needs to connect to the Decaid gateway:
+Decaid answers browsers only from its own origins: the skin page it serves, the
+API port and the API docs port, on `localhost` or the device's numeric address
+(see [Browser origins](Api.md#browser-origins)). A page served by a dev server
+on your computer is a different origin, so a `fetch` or WebSocket from it
+straight to `http://<gateway-ip>:8080` is refused with 403 and gets no CORS
+grant. Let the dev server proxy the API instead: the page then only talks to
+its own origin. The proxy below refuses a request whose `Origin` is not the dev
+page, removes the `Origin` header and forwards the rest, `Referer` and
+`Sec-Fetch-*` included. A request from the dev page reaches the device with
+`Sec-Fetch-Site: same-origin` and is admitted as same-origin. A request another
+website in the same browser starts without an `Origin` (an image or a link to
+the dev server) still carries `Sec-Fetch-Site: cross-site`, and the device
+refuses it. Do not strip `Referer` or `Sec-Fetch-*` in the proxy: such a request
+would then reach the device without browser headers and be admitted like any
+non-browser client, so every website open in the same browser could use the
+device through the proxy. A browser that sends a `Referer` but no Fetch Metadata
+(for example Safari before 16.4) gets `403` for every proxied request, because
+the `Referer` names the dev server, not the device; develop in a current
+browser.
+
+With Vite:
 
 ```javascript
-// Use environment variable or config
-const GATEWAY_URL = process.env.NEXT_PUBLIC_GATEWAY_URL || 'http://192.168.1.100:8080';
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://192.168.1.100:8080';
+// vite.config.js
+const gateway = 'http://192.168.1.100:8080';
+const devOrigins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
+const forwardDevPageOnly = (proxy) => {
+  const forward = (proxyRequest, request) => {
+    const origin = request.headers.origin;
+    if (origin !== undefined && !devOrigins.has(origin)) {
+      proxyRequest.destroy();
+      return;
+    }
+    proxyRequest.removeHeader('origin');
+  };
+  proxy.on('proxyReq', forward);
+  proxy.on('proxyReqWs', forward);
+};
 
-// In your API client
-export const apiClient = {
-  async getMachineState() {
-    const response = await fetch(`${GATEWAY_URL}/api/v1/machine/state`);
-    return response.json();
+export default {
+  base: './',
+  server: {
+    proxy: {
+      '/api': {
+        target: gateway,
+        changeOrigin: true,
+        configure: forwardDevPageOnly,
+      },
+      '/ws': {
+        target: gateway,
+        changeOrigin: true,
+        ws: true,
+        configure: forwardDevPageOnly,
+      },
+    },
   },
-  
-  connectSnapshot() {
-    return new WebSocket(`${WS_URL}/ws/v1/machine/snapshot`);
-  }
 };
 ```
 
-**Development `.env.local`:**
-```bash
-NEXT_PUBLIC_GATEWAY_URL=http://192.168.1.100:8080
-NEXT_PUBLIC_WS_URL=ws://192.168.1.100:8080
+In the skin, use the proxy paths on the dev server and the API port of the
+page's host when Decaid serves it:
+
+```javascript
+const apiHost = import.meta.env.DEV ? location.host : `${location.hostname}:8080`;
+
+export const apiClient = {
+  async getMachineState() {
+    const response = await fetch(`http://${apiHost}/api/v1/machine/state`);
+    return response.json();
+  },
+
+  connectSnapshot() {
+    return new WebSocket(`ws://${apiHost}/ws/v1/machine/snapshot`);
+  },
+};
 ```
+
+Other dev servers work the same way as long as the proxy forwards WebSockets,
+refuses other origins, removes the `Origin` header of the dev page and passes
+`Referer` and `Sec-Fetch-*` through unchanged.
 
 ---
 
@@ -3720,7 +4451,24 @@ The Settings screen provides a skin selector dropdown with built-in management:
 1. Open **Settings** → tap the skin selector dropdown
 2. Select **"Install from .zip..."**
 3. Pick a `.zip` file containing your skin (must include `index.html` at root)
-4. The skin is extracted to app storage, set as default, and served immediately
+4. The skin is extracted to app storage as an independent local installation
+with its own local installation id. Installing the first skin selects and
+serves it immediately; a new local copy installed beside existing skins is
+added to the list without replacing or automatically selecting the current
+skin.
+
+**Installing from GitHub and explicit adoption:**
+- **GitHub Release** and **GitHub Branch** install into the skin's source
+  installation. A same-manifest fork from another repository or branch is
+  added as an independent copy without changing the original, its protection or
+  the current selection.
+- When unprotected local/detached installations exist, the install dialog also
+  offers an explicit **Installation target** choice. Selecting an exact
+  installation adopts it: the package must declare the same manifest id and
+  the source must be unclaimed, the target keeps its installation id and
+  selection, and the source association is committed only after the
+  installation succeeds. The default remains **Install as a new copy**; a
+  normal install never adopts a same-id local skin automatically.
 
 **Live-Edit Mode (Development):**
 1. Select **"Live-edit from folder..."** in the skin dropdown
@@ -3730,10 +4478,27 @@ The Settings screen provides a skin selector dropdown with built-in management:
 
 Live-edit validates that the selected folder contains an `index.html`.
 
+**Skin selector display and selection:**
+- Each list entry shows the skin name, its distribution source (GitHub release
+  repository, GitHub branch `owner/repository@branch`, redacted URL origin, or
+  **Local**), whether it is **Bundled** or **User-installed**, and the exact
+  installation id when names or manifest ids repeat. URL query, fragment and
+  credentials are never shown in the selector or logged.
+- Selecting an entry persists and serves that exact installation's files; a
+  same-name fork is never selected by manifest id. Embedded skin switching and
+  cross-skin asset requests likewise address the exact installation id.
+
 **Deleting a Skin:**
-- Non-bundled skins show a delete button (trash icon) in the dropdown
-- Confirmation dialog prevents accidental deletion
-- If the deleted skin is currently active, Decaid switches to the default skin
+- Non-bundled installations show a delete button (trash icon) in the dropdown;
+  bundled originals remain protected even when a same-id fork is installed.
+- Confirmation dialog prevents accidental deletion. Removal targets the exact
+  installation id and leaves every other copy, including its files, metadata,
+  selection and update tracking, untouched.
+- If the deleted installation is currently active, Decaid selects the persisted
+  deterministic fallback — canonical Streamline, then another bundled
+  installation, then another usable installation, with stable id order within
+  each rank — and restarts the skin server on it; if no usable fallback remains,
+  the selection clears and the server stops.
 
 **Platform Support:**
 
@@ -3766,9 +4531,9 @@ http://<host>:8080/api/v1/plugins/settings.reaplugin/ui?backName=MySkin
 
 This shows "Back to MySkin" in the settings plugin's nav bar. When clicked, it navigates to `http://<host>:3000/?_=<timestamp>` (with cache busting). This allows skins to provide a "Settings" link that returns to the skin after configuration changes.
 
-**External links:** When a skin runs inside the embedded webview (mobile/desktop app), navigations to the active skin origin, `localhost:3000`, and the settings plugin load in place; any other `http`/`https` link opens in the **system browser** while the skin stays loaded. A plain `<a href="https://…">` works, but the in-app webview blocks `target="_blank"` popups (`javaScriptCanOpenWindowsAutomatically: false`). For JS-driven links, use a delegated click handler with `window.open(url, '_blank')` and a `location.href` fallback so the navigation reaches `shouldOverrideUrlLoading` and is handed off to the OS.
+**External links:** When a skin runs inside the embedded webview (mobile/desktop app), navigations to the active skin origin, `localhost:3000`, and the settings plugin load in place; `https://decentespresso.com` and `https://www.decentespresso.com` links (default port, no credentials) open in an **in-app browser** over the skin where the platform has one (falling back to the system browser if it is unsupported or fails to launch; closing it, even before the page loads, returns to the skin), and any other `http`/`https` link opens in the **system browser**; either way the skin stays loaded. A plain `<a href="https://…">` works, but the in-app webview blocks `target="_blank"` popups (`javaScriptCanOpenWindowsAutomatically: false`). For JS-driven links, use a delegated click handler with `window.open(url, '_blank')` and a `location.href` fallback so the navigation reaches `shouldOverrideUrlLoading` and is handed off to the OS.
 
-**Return to the dashboard:** Port 3000 is a stable no-store entry point that redirects to the selected skin's origin, normally retained across restarts as described in [Skin Origins and Browser Storage](#skin-origins-and-browser-storage). The active origin loads the tokenless `/__decent/skin-api.js` from an absolute same-origin URL, which exposes `window.decentApp.exitToDashboard()` and `window.decentApp.switchSkin(skinId)`, described in [Switching Skins from an Embedded Skin](#switching-skins-from-an-embedded-skin). ReaPrime stores a newly rotated, skin-bound account-proxy token in escaped page metadata that only the same-origin script reads; switching or stopping the server revokes it. Separate skin origins prevent a stale tab from reading another skin's token. Token injection accepts loopback and IP addresses currently assigned to the device, including Ethernet and secondary adapters; arbitrary hostnames and stale addresses are rejected. If local interface enumeration is unavailable, the WiFi address cached for the server link is used as a fallback. A hostname that resolves to one of those addresses — a router DNS record, an mDNS name, a hosts file entry — reaches the entry redirect and receives the script tag, but never the token, which stays restricted to loopback and literal device addresses so the DNS-rebinding boundary holds. A skin that needs the account-proxy token must therefore be opened by loopback or device IP; a skin that only needs `window.decentApp` also works when opened by name. The script response also uses `Cross-Origin-Resource-Policy: same-origin`. In the embedded webview the callback closes the skin and reveals the Decent dashboard. In an external browser it is a no-op. The same script exposes `window.decentApp.exitApp()`, for example after asking the machine to sleep. It returns `false` and does nothing outside the embedded WebView. Like `switchSkin`, it navigates the top frame to `/__decent/exit-app?nonce=<nonce>` on its own origin, and Decaid accepts the request only with the active `SkinView`'s main-frame nonce, so a cross-origin subframe cannot trigger it. On Android it moves Decaid to the background like the Home button, so machine connections and wake schedules keep running and reopening Decaid returns to the skin. Desktop builds quit. iOS does not let apps close themselves, so the call does nothing there. The script works with `script-src 'self'`; policies that reject all same-origin scripts, such as `script-src 'none'` or nonce-only policies without `'self'`, also reject this API.
+**Return to the dashboard:** Port 3000 is a stable no-store entry point that redirects to the selected skin's origin, normally retained across restarts as described in [Skin Origins and Browser Storage](#skin-origins-and-browser-storage). The active origin loads the tokenless `/__decent/skin-api.js` from an absolute same-origin URL, which exposes `window.decentApp.exitToDashboard()` and `window.decentApp.switchSkin(skinId)`, described in [Switching Skins from an Embedded Skin](#switching-skins-from-an-embedded-skin), and `window.decentApp.shareShot(serial, shotId)`, described in [Publishing a Shot from a Skin](#publishing-a-shot-from-a-skin). ReaPrime stores a newly rotated, skin-bound account-proxy token in escaped page metadata that only the same-origin script reads; switching or stopping the server revokes it. Separate skin origins prevent a stale tab from reading another skin's token. Token injection accepts loopback and IP addresses currently assigned to the device, including Ethernet and secondary adapters; arbitrary hostnames and stale addresses are rejected. If local interface enumeration is unavailable, the WiFi address cached for the server link is used as a fallback. A hostname that resolves to one of those addresses — a router DNS record, an mDNS name, a hosts file entry — is redirected by the port 3000 entry point (and an inactive skin's alias port) to the device's numeric address (the address the name resolves to, or with several addresses of the client's family the one on the client's subnet; only when none fits is the name kept). Names other than `.local`, the device's own host name and `allowedHostNames` entries get `403` on every skin port, so `http://decent.local:3000` opens the skin on a working origin with the token; the API refuses browser pages opened by name. A page fetched from the skin port itself by name still receives the script tag but never the token, which stays restricted to loopback and literal device addresses so the DNS-rebinding boundary holds. The skin server reads the raw `Host` header and serves neither the script tag nor the token to a request carrying `Forwarded` or `X-Forwarded-*` headers. The script response also uses `Cross-Origin-Resource-Policy: same-origin`. In the embedded webview the callback closes the skin and reveals the Decent dashboard. In an external browser it is a no-op. The same script exposes `window.decentApp.exitApp()`, for example after asking the machine to sleep. It returns `false` and does nothing outside the embedded WebView. Like `switchSkin`, it navigates the top frame to `/__decent/exit-app?nonce=<nonce>` on its own origin, and Decaid accepts the request only with the active `SkinView`'s main-frame nonce, so a cross-origin subframe cannot trigger it. On Android it moves Decaid to the background like the Home button, so machine connections and wake schedules keep running and reopening Decaid returns to the skin. Desktop builds quit. iOS does not let apps close themselves, so the call does nothing there. The script works with `script-src 'self'`; policies that reject all same-origin scripts, such as `script-src 'none'` or nonce-only policies without `'self'`, also reject this API.
 
 The embedded webview also shows a platform-specific navigation guide when a skin opens. On Windows, choose **Back to Dashboard** from the system menu, available from the window icon or by right-clicking the title bar. Disable or restore the guide in **Settings** under **General** with **Skin navigation guide**.
 
@@ -3787,23 +4552,30 @@ rows and are limited to 85% of available height. Opening or closing the compact
 list does not resize, remount or navigate the WebView. Back, Escape, outside
 taps and X close only the notification view.
 There are no generic trash, dismissal or Dismiss all controls.
+Confirmed Decaid app updates offer one View action. It closes the center and
+opens Settings' existing update dialog on the launcher, outside the skin.
+Viewing does not start a download. Android downloads show shared updater
+progress and require the dialog's Download and Install confirmations. Back or
+Cancel closes the dialog without cancelling a download; reopening reveals the
+existing operation rather than starting another. An open dialog follows the
+latest confirmed release and reports when the update is no longer available.
+Other platforms retain their supported release-viewing behavior. Restored
+notices require an update check before their actions become available.
 The heading's close tooltip uses Flutter's localized label; the native app
 currently enables English only, independently of each skin's language support.
 The originating service or plugin withdraws resolved conditions; no history is
 retained. Reading never resolves a condition or resumes uploads. Skins gain
 no notification API, and existing navigation-guide SnackBars keep their actions.
 Opening the list marks only its initial snapshot read; closing it does not mark
-later arrivals or changes read. An explicit Skip this version action skips only
-the displayed, confirmed update. A restored, unconfirmed app update
-replaces View/Download with one "Check for updates" button using the same manual
+later arrivals or changes read. A restored, unconfirmed app update
+replaces View with one "Check for updates" button using the same manual
 app-update service as Settings. Checking disables that button; failure keeps the
-notice and allows retry. Confirmation restores View/Download/Skip, a newer update
+notice and allows retry. Confirmation restores View, a newer update
 replaces the entry, and a successful obsolete/no-update result removes it.
 Opening the list does not trigger a check or change the background schedule.
 Plugin notices cannot acquire this trusted host control.
-Android's Download action closes the
-list before opening download confirmation. Cancelling that confirmation retains
-the update notice, and installation still requires a separate action.
+Android's Download and Install actions remain in the shared updater dialog,
+not in the notification list. Closing that dialog retains the update notice.
 
 **Server control endpoints:**
 
@@ -3950,15 +4722,27 @@ Decaid tracks skin metadata in `.rea_metadata.json`:
 {
   "my-nextjs-skin": {
     "skinId": "my-nextjs-skin",
+    "manifestId": "my-nextjs-skin",
     "sourceUrl": "github_branch:username/repo@dist",
     "etag": "\"abc123def456\"",
     "lastModified": "Wed, 01 Feb 2026 12:00:00 GMT",
     "commitHash": "branch:dist",
+    "installedVersion": "1.4.0",
     "installedAt": "2026-02-01T12:00:00Z",
     "lastChecked": "2026-02-09T10:30:00Z"
   }
 }
 ```
+
+`manifestId` records the skin id the installed package declares. The metadata
+key is the installation id, which is also the public actionable `id`: historical
+installations keep their existing id (for example `my-nextjs-skin`), while every
+new user copy receives a stable collision-safe source-qualified id (remote
+sources) or an independent local id (local imports); asset seeding, configured
+bundles and the canonical publisher of the packaged original keep their
+canonical id. `GET /api/v1/webui/skins` and
+`GET /api/v1/webui/skins/{id}` return both `id` and `manifestId`, so a client can
+address an exact copy without treating a manifest id as globally unique.
 
 `sourceUrl` records where a skin came from so it can be refreshed later:
 
@@ -3968,6 +4752,27 @@ Decaid tracks skin metadata in `.rea_metadata.json`:
   tracking) are stored alongside and re-applied on every update.
 - A plain `http(s)://` URL — raw URL installs, tracked via `etag` /
   `lastModified` headers
+
+`installedVersion` records the `version` the installed package's manifest
+declared when Decaid installed it. It is a copy of the installed manifest value,
+not a remote answer, and it is never taken from a release tag, `commitHash`, an
+`etag` / `lastModified` header or the asset file name. It is internal on-disk
+tracking for cache-hit verification only: the `reaMetadata` of
+`GET /api/v1/webui/skins`, `GET /api/v1/webui/skins/{id}` and
+`GET /api/v1/webui/skins/default` never carries an `installedVersion` key, not
+even as `null`.
+
+`sourceUrl` records the distribution source identity, not the exact release: a
+release repository is one source for every tag, asset and prerelease, and a
+branch is one source for its exact `owner/repository@branch`. A source that
+resolves to a second manifest id is rejected with an actionable error instead of
+replacing the installed skin — see
+[One skin per distribution source](#one-skin-per-distribution-source). Different
+sources with the same manifest id coexist as separate installations — see
+[Side-by-side skin installations](#side-by-side-skin-installations).
+A skin that the startup correction detached from its source has no entry here
+until it is installed again or explicitly adopted; see
+[Legacy Nova installations of `NilsBruch/NSX`](#legacy-nova-installations-of-nilsbruchnsx).
 
 ### Installed version versus remote version
 
@@ -4018,12 +4823,57 @@ rejected as an invalid package and the installed skin is left alone.
   `releaseAssetName` and `includePrerelease`). The comparison uses that recorded
   source identity, not the installed manifest `version`.
 - The package download is skipped only when the recorded source still
-  matches: the resolved release tag is the recorded one, or the source
-  returns the recorded HTTP `ETag` / `Last-Modified` validator. When neither
-  matches, including when the source supplies no validator, the package may be
-  downloaded and reinstalled even if its URL and content are unchanged.
+  matches and the installed package is verified: the resolved release tag is
+  the recorded one, or the source returns the recorded HTTP `ETag` /
+  `Last-Modified` validator, and the installed package passes the inspection
+  below. When neither matches, including when the source supplies no validator,
+  the package may be downloaded and reinstalled even if its URL and content are
+  unchanged. See [Cache-hit verification](#cache-hit-verification).
 - Updates are automatic for remote bundled skins and all user-installed skins
-  (GitHub branch, GitHub release, or raw URL)
+  (GitHub branch, GitHub release, or raw URL). Every installation keeps its own
+  update tracking and result: updating a same-manifest fork never changes the
+  original's files, metadata, selection or bundled protection, and a failure on
+  one installation does not stop other installations in the same check.
+
+### Cache-hit verification
+
+An unchanged validator is not proof that the installed package is intact, so
+Decaid inspects the installed canonical package before it reports
+`alreadyCurrent` for a cache hit. The inspected conditions are the same for a
+release whose recorded tag still matches and for a branch or URL whose `etag` or
+`lastModified` still matches:
+
+- the skin directory exists inside the managed root and resolves to it, or to
+a package whose manifest declares the bound skin id when the directory was
+renamed;
+- `index.html` is a readable regular file inside the package;
+- `skin-manifest.json` (or `manifest.json`) is readable JSON whose `id` is the
+bound skin id;
+- the manifest `version` equals the `installedVersion` recorded in
+`.rea_metadata.json` (that field is storage-only and never leaves the device).
+
+A missing directory, a package without `index.html`, an unreadable manifest, a
+manifest that declares another skin id, or a version that differs from the
+recorded one all fall back to the conservative path: the source is downloaded
+and the package is reinstalled, and the result is reported as `updated`. Files,
+the recorded source and the remote-bundled marker are only replaced by a
+successful reinstall, so a failed download reports `failed` and leaves the
+installed state as it was.
+
+A healthy, unchanged package still reports `alreadyCurrent` without downloading
+anything, for a matching release tag, a matching branch `etag` and a matching
+URL `etag` or `Last-Modified`.
+
+Limits, by design: Decaid compares identity, entry point and the recorded
+manifest version, not package content. A restored or hand-edited copy that
+declares the same skin id and the same version as the recorded one cannot be
+distinguished from the copy that was downloaded. The check reads only the
+installed manifest, so an asset replaced upstream under an unchanged tag stays
+invisible to it until a download is triggered for another reason. A record
+written by an older Decaid version has no `installedVersion`, so its first
+check after the upgrade re-downloads the source once and records it. No content
+digest or other unbounded hash is stored, and no persisted schema was
+redesigned for this check.
 
 ---
 
@@ -4201,8 +5051,21 @@ Check asset paths are relative:
 ### WebSocket Connection Fails
 
 During development with skin on `localhost:3000` and gateway on `192.168.1.100:8080`:
-- Ensure CORS is enabled on gateway (it is by default)
-- Use explicit gateway IP in `NEXT_PUBLIC_WS_URL`
+- The gateway only answers browsers from its own origins and only grants CORS to
+  them (see [Browser origins](Api.md#browser-origins)), so a page on a dev
+  server is refused with 403. Proxy the API through the dev server and drop the
+  `Origin` header, as in
+  [Connect to Gateway During Development](#3-connect-to-gateway-during-development),
+  or install the build on the device and test it there
+- Open skins by the device's numeric address, `localhost`, or a DNS name
+  explicitly listed in `allowedHostNames`. Use the same name for API calls.
+  Implicit admission of a `.local` name alone does not grant origin trust.
+  The API and skin ports answer only numeric addresses,
+  `localhost`, `.local` names, the device's own host name and the names in the
+  `allowedHostNames` setting; any other `Host` gets `403`
+- Build API URLs from the page's own `location.hostname`: a page on `localhost`
+  that loads images or links from `127.0.0.1:8080` (or the reverse) is
+  cross-site to the browser and is refused
 - Check browser console for connection errors
 
 ### Skin Not Appearing in Decaid

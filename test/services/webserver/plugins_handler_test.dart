@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:reaprime/src/plugins/plugin_compatibility.dart';
 import 'package:reaprime/src/plugins/plugin_loader_service.dart';
 import 'package:reaprime/src/plugins/plugin_manager.dart';
 import 'package:reaprime/src/plugins/plugin_manifest.dart';
@@ -9,9 +10,45 @@ import 'package:shelf_plus/shelf_plus.dart';
 
 import '../../plugins/plugin_test_helpers.dart';
 
-class _FakePluginLoaderService extends Fake implements PluginLoaderService {}
+class _FakePluginLoaderService extends Fake implements PluginLoaderService {
+  @override
+  String get hostVersion => '0.9.5';
+
+  @override
+  List<PluginBlockedHeader> get blockedPlugins => const [];
+
+  @override
+  PluginBlockedHeader? blockedPluginHeader(String pluginId) => null;
+
+  @override
+  bool isPluginBlocked(String pluginId) => false;
+
+  @override
+  List<PluginBlockedBundleUpdate> get blockedBundleUpdates => const [];
+
+  @override
+  PluginBlockedBundleUpdate? blockedBundleUpdate(String pluginId) => null;
+}
 
 class _SettingsPluginLoaderService extends Fake implements PluginLoaderService {
+  @override
+  String get hostVersion => '0.9.5';
+
+  @override
+  List<PluginBlockedHeader> get blockedPlugins => const [];
+
+  @override
+  PluginBlockedHeader? blockedPluginHeader(String pluginId) => null;
+
+  @override
+  bool isPluginBlocked(String pluginId) => false;
+
+  @override
+  List<PluginBlockedBundleUpdate> get blockedBundleUpdates => const [];
+
+  @override
+  PluginBlockedBundleUpdate? blockedBundleUpdate(String pluginId) => null;
+
   Map<String, dynamic> publicSettings = {
     'Username': 'user',
     'Password': {'isSet': true},
@@ -74,6 +111,50 @@ void main() {
         pluginManager: manager,
         pluginService: pluginService,
       ).addRoutes(app);
+    });
+
+    test('dispatch diagnostics are opt-in, read-only and scoped to live listeners', () async {
+      Future<Map> snapshot() async {
+        final response = await app.call(
+          Request(
+            'GET',
+            Uri.parse('http://localhost/api/v1/diagnostics/plugins'),
+          ),
+        );
+        expect(response.statusCode, 200);
+        return jsonDecode(await response.readAsString()) as Map;
+      }
+
+      Future<void> load(
+        String id,
+        Set<PluginPermissions> allowed,
+      ) => manager.loadPlugin(
+        id: id,
+        manifest: testManifest(id, permissions: allowed),
+        settings: const {},
+        jsCode:
+            'function createPlugin(host){return {id:"$id", onEvent(event){}};}',
+      );
+      await load(pluginId, {PluginPermissions.eventsMachine});
+      await load('denied', {});
+      manager.broadcastEvent('stateUpdate', {});
+      expect(await snapshot(), {'enabled': false});
+      manager.dispatchMetricsEnabled = true;
+      manager.broadcastEvent('other', {});
+      manager.broadcastEvent('stateUpdate', {'secret': 'raw-payload'});
+      final first = await snapshot();
+      expect(first['enabled'], true);
+      expect(first['broadcast']['count'], 1);
+      expect(first['plugins'].keys, [pluginId]);
+      expect(first['plugins'][pluginId]['count'], 1);
+      expect(jsonEncode(first), isNot(contains('raw-payload')));
+      expect(await snapshot(), first);
+      await manager.unloadPlugin(pluginId);
+      expect((await snapshot())['plugins'], isEmpty);
+      manager.dispatchMetricsEnabled = false;
+      expect(await snapshot(), {'enabled': false});
+      manager.dispatchMetricsEnabled = true;
+      expect((await snapshot())['broadcast']['count'], 0);
     });
 
     test('GET returns secure state without the credential', () async {

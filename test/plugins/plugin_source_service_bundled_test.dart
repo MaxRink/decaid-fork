@@ -10,6 +10,7 @@ import 'package:reaprime/src/plugins/plugin_loader_service.dart';
 import 'package:reaprime/src/plugins/plugin_source.dart';
 import 'package:reaprime/src/plugins/plugin_source_service.dart';
 import 'package:reaprime/src/util/remote_update_exception.dart';
+import 'package:reaprime/src/util/remote_update_report.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'plugin_test_helpers.dart';
@@ -103,8 +104,13 @@ function createPlugin() {
         if (url.contains('/releases/tags/')) {
           return http.Response(releaseJson(url.split('/').last, assets), 200);
         }
-        if (url.contains('/commits/')) {
-          return http.Response(jsonEncode({'sha': commit}), 200);
+        if (url.contains('/branches/')) {
+          return http.Response(
+            jsonEncode({
+              'commit': {'sha': commit},
+            }),
+            200,
+          );
         }
         if (url.startsWith('https://example.test/assets/')) {
           return http.Response.bytes(releaseArchive ?? pluginArchive(), 200);
@@ -148,20 +154,27 @@ function createPlugin() {
     group('bundled plugin provenance', () {
       const dye2Id = 'dye2.reaplugin';
 
-      Future<void> bundledUpgrade(String version) => loader.updatePluginSource(
-        dye2Id,
-        manifestJson: manifestJson(dye2Id, version: version),
-        pluginJs: pluginJs(dye2Id),
-      );
+      Future<void> bundledUpgrade(String version) async {
+        final metadata = sourceFile(dye2Id).readAsStringSync();
+        await loader.updatePluginSource(
+          dye2Id,
+          manifestJson: manifestJson(dye2Id, version: version),
+          pluginJs: pluginJs(dye2Id),
+        );
+        sourceFile(dye2Id).writeAsStringSync(metadata);
+      }
 
       Future<void> installBundledCopy({
         String pluginId = dye2Id,
         String version = '0.1.4',
+        List<String> permissions = const [],
       }) async {
         final staging = Directory('${tempDir.path}/bundled_$pluginId')
           ..createSync(recursive: true);
         File('${staging.path}/manifest.json').writeAsStringSync(
-          jsonEncode(manifestJson(pluginId, version: version)),
+          jsonEncode(
+            manifestJson(pluginId, version: version, permissions: permissions),
+          ),
         );
         File('${staging.path}/plugin.js').writeAsStringSync(pluginJs(pluginId));
         await loader.installPluginPackage(staging);
@@ -183,6 +196,75 @@ function createPlugin() {
                 .toJson(),
           ),
         );
+      }
+
+      void writeHistoricalIncompatibleUpdate(String version) {
+        final source = service.sourceFor(dye2Id)!;
+        sourceFile(dye2Id).writeAsStringSync(
+          jsonEncode(
+            source
+                .copyWith(
+                  incompatibleUpdate: PluginIncompatibleUpdate(
+                    pluginId: dye2Id,
+                    version: version,
+                    releaseTag: 'v$version',
+                    minDecaidVersion: '0.9.6',
+                    hostVersion: '0.9.5',
+                    detectedAt: DateTime.utc(2024, 1, 1),
+                  ),
+                )
+                .toJson(),
+          ),
+        );
+      }
+
+      Future<void> expectConsecutiveChecksShortCircuit(String tag) async {
+        await installBundledCopy(version: '1.0.0');
+        service.seedBundledSources();
+        final source = service.sourceFor(dye2Id)!;
+        sourceFile(dye2Id).writeAsStringSync(
+          jsonEncode(source.copyWith(releaseTag: tag).toJson()),
+        );
+        var downloads = 0;
+        final client = MockClient((request) async {
+          final url = request.url.toString();
+          if (url.contains('/releases/latest') || url.endsWith('/releases')) {
+            final body = releaseJson(tag, ['plugin.zip']);
+            return http.Response(
+              url.endsWith('/releases') ? '[$body]' : body,
+              200,
+            );
+          }
+          if (url.contains('/releases/tags/')) {
+            return http.Response(
+              releaseJson(url.split('/').last, ['plugin.zip']),
+              200,
+            );
+          }
+          if (url.startsWith('https://example.test/assets/')) {
+            downloads++;
+            return http.Response.bytes(
+              pluginArchive(pluginId: dye2Id, version: '1.0.0'),
+              200,
+            );
+          }
+          return http.Response('not found: $url', 404);
+        });
+
+        for (var check = 0; check < 2; check++) {
+          final report = await http.runWithClient(
+            () => service.checkForPluginUpdates(),
+            () => client,
+          );
+          expect(report.hasFailures, isFalse);
+          expect(
+            report.results.single.status,
+            RemoteUpdateStatus.alreadyCurrent,
+          );
+        }
+        expect(downloads, 0);
+        expect(service.sourceFor(dye2Id)?.releaseTag, tag);
+        expect(loader.getPluginManifest(dye2Id)?.version, '1.0.0');
       }
 
       test('a freshly installed bundled DYE2 gets its repo', () async {
@@ -227,6 +309,112 @@ function createPlugin() {
         expect(source.releaseTag, 'v0.1.2');
         expect(source.assetName, isNull);
       });
+
+      test('bundled auto flow calibration gets its canonical repo', () async {
+        const pluginId = 'auto-flow-cal.reaplugin';
+        await installBundledCopy(pluginId: pluginId, version: '2.1.1');
+
+        service.seedBundledSources();
+
+        final source = service.sourceFor(pluginId)!;
+        expect(source.kind, PluginSourceKind.githubRelease);
+        expect(source.repo, 'decentespresso/decaid-de1-autocal-plugin');
+        expect(source.releaseTag, 'v2.1.1');
+        expect(source.assetName, isNull);
+      });
+
+      test(
+        'versioned auto flow release asset updates through the normal selector',
+        () async {
+          const pluginId = 'auto-flow-cal.reaplugin';
+          await installBundledCopy(
+            pluginId: pluginId,
+            version: '2.1.1',
+            permissions: const ['api'],
+          );
+          service.seedBundledSources();
+          await loader.setMachineControlGrant(pluginId, true);
+          final requested = <String>[];
+
+          await http.runWithClient(() => service.updateAllPlugins(), () {
+            return MockClient((request) async {
+              requested.add(request.url.toString());
+              final url = request.url.toString();
+              if (url.contains('/releases/latest')) {
+                return http.Response(
+                  releaseJson('v2.2.0', [
+                    'auto-flow-cal-v2.2.0.zip',
+                    'auto-flow-cal-v2.2.0.zip.sha256',
+                  ]),
+                  200,
+                );
+              }
+              if (url.endsWith('/auto-flow-cal-v2.2.0.zip')) {
+                return http.Response.bytes(
+                  pluginArchive(
+                    pluginId: pluginId,
+                    version: '2.2.0',
+                    permissions: const ['api'],
+                    marker: 'new code',
+                  ),
+                  200,
+                );
+              }
+              return http.Response('not found: $url', 404);
+            });
+          });
+
+          expect(
+            requested.first,
+            contains(
+              '/repos/decentespresso/decaid-de1-autocal-plugin/releases/latest',
+            ),
+          );
+          expect(loader.getPluginManifest(pluginId)?.version, '2.2.0');
+          expect(service.sourceFor(pluginId)?.releaseTag, 'v2.2.0');
+          expect(loader.machineControlGranted(pluginId), isFalse);
+          expect(
+            loader.pluginManager.notifications.value.single.message,
+            contains('Allow machine control'),
+          );
+          expect(
+            requested,
+            contains('https://example.test/assets/auto-flow-cal-v2.2.0.zip'),
+          );
+          expect(
+            requested,
+            isNot(
+              contains(
+                'https://example.test/assets/auto-flow-cal-v2.2.0.zip.sha256',
+              ),
+            ),
+          );
+        },
+      );
+
+      test(
+        'auto flow seeding leaves an explicitly selected source alone',
+        () async {
+          const pluginId = 'auto-flow-cal.reaplugin';
+          await http.runWithClient(
+            () => service.installFromGitHubBranch('someone/auto-flow-cal-fork'),
+            () => gitHubClient(
+              commit: 'fork-commit',
+              branchArchive: pluginArchive(
+                pluginId: pluginId,
+                version: '2.1.1',
+              ),
+            ),
+          );
+
+          service.seedBundledSources();
+
+          final source = service.sourceFor(pluginId)!;
+          expect(source.kind, PluginSourceKind.githubBranch);
+          expect(source.repo, 'someone/auto-flow-cal-fork');
+          expect(source.commit, 'fork-commit');
+        },
+      );
 
       test('an existing DYE2 without metadata is migrated', () async {
         await installBundledCopy();
@@ -316,6 +504,140 @@ function createPlugin() {
           expect(source.releaseTag, 'v0.2.0');
         },
       );
+
+      test(
+        'seeding clears an incompatible update the bundled copy satisfies',
+        () async {
+          await installBundledCopy();
+          service.seedBundledSources();
+          writeHistoricalIncompatibleUpdate('0.2.0');
+
+          await bundledUpgrade('0.2.0');
+          service.seedBundledSources();
+
+          final source = service.sourceFor(dye2Id)!;
+          expect(source.incompatibleUpdate, isNull);
+          expect(source.releaseTag, 'v0.2.0');
+        },
+      );
+
+      test(
+        'seeding keeps an incompatible update newer than the bundled copy',
+        () async {
+          await installBundledCopy();
+          service.seedBundledSources();
+          writeHistoricalIncompatibleUpdate('0.3.0');
+
+          await bundledUpgrade('0.2.0');
+          service.seedBundledSources();
+
+          final source = service.sourceFor(dye2Id)!;
+          expect(source.incompatibleUpdate?.version, '0.3.0');
+          expect(source.releaseTag, 'v0.2.0');
+        },
+      );
+
+      test(
+        'consecutive automatic checks preserve a bare installed tag',
+        () async {
+          await expectConsecutiveChecksShortCircuit('1.0.0');
+        },
+      );
+
+      test(
+        'consecutive automatic checks preserve a v-prefixed installed tag',
+        () async {
+          await expectConsecutiveChecksShortCircuit('v1.0.0');
+        },
+      );
+
+      test('repeated seeding preserves a suppressed candidate behind the installed floor', () async {
+        await installBundledCopy(version: '1.0.0');
+        service.seedBundledSources();
+        final source = service.sourceFor(dye2Id)!;
+        sourceFile(dye2Id).writeAsStringSync(
+          jsonEncode(
+            source
+                .copyWith(
+                  pendingUpdate: PluginPendingUpdate(
+                    version: '1.0.0',
+                    releaseTag: 'v1.0.0',
+                    addedPermissions: const ['api'],
+                    detectedAt: DateTime.utc(2024, 1, 1),
+                  ),
+                  incompatibleUpdate: PluginIncompatibleUpdate(
+                    pluginId: dye2Id,
+                    version: '1.0.0',
+                    releaseTag: 'v1.0.0',
+                    minDecaidVersion: '0.9.6',
+                    hostVersion: '0.9.5',
+                    detectedAt: DateTime.utc(2024, 1, 1),
+                  ),
+                )
+                .toJson(),
+          ),
+        );
+
+        service.seedBundledSources();
+        expect(service.sourceFor(dye2Id)?.pendingUpdate?.version, '1.0.0');
+        expect(service.sourceFor(dye2Id)?.incompatibleUpdate?.version, '1.0.0');
+        service.seedBundledSources();
+        expect(service.sourceFor(dye2Id)?.pendingUpdate?.version, '1.0.0');
+        expect(service.sourceFor(dye2Id)?.incompatibleUpdate?.version, '1.0.0');
+        expect(service.sourceFor(dye2Id)?.releaseTag, 'v1.0.0');
+
+        await bundledUpgrade('1.1.0');
+        service.seedBundledSources();
+        expect(service.sourceFor(dye2Id)?.pendingUpdate, isNull);
+        expect(service.sourceFor(dye2Id)?.incompatibleUpdate, isNull);
+        expect(service.sourceFor(dye2Id)?.releaseTag, 'v1.1.0');
+      });
+
+      test('a seeded bundled source short-circuits a re-cut release at the same tag', () async {
+        await installBundledCopy();
+        service.seedBundledSources();
+        var downloads = 0;
+        final client = MockClient((request) async {
+          final url = request.url.toString();
+          if (url.contains('/releases/latest') || url.endsWith('/releases')) {
+            final body = jsonEncode({
+              'tag_name': 'v0.1.4',
+              'name': 'v0.1.4',
+              'assets': [
+                {
+                  'name': 'plugin.zip',
+                  'browser_download_url':
+                      'https://example.test/assets/plugin.zip',
+                  'id': 909,
+                  'digest': 'sha256:re-cut',
+                  'updated_at': '2026-12-21T10:00:00Z',
+                },
+              ],
+            });
+            return http.Response(
+              url.endsWith('/releases') ? '[$body]' : body,
+              200,
+            );
+          }
+          if (url.startsWith('https://example.test/assets/')) {
+            downloads++;
+            return http.Response('should not download', 500);
+          }
+          return http.Response('not found: $url', 404);
+        });
+
+        final report = await http.runWithClient(
+          () => service.checkForPluginUpdates(),
+          () => client,
+        );
+
+        expect(report.hasFailures, isFalse);
+        expect(report.results.single.status, RemoteUpdateStatus.alreadyCurrent);
+        expect(downloads, 0);
+        expect(loader.getPluginManifest(dye2Id)?.version, '0.1.4');
+        expect(service.sourceFor(dye2Id)?.releaseTag, 'v0.1.4');
+        expect(service.sourceFor(dye2Id)?.incompatibleUpdate, isNull);
+      });
 
       test('seeding leaves a user-chosen source alone', () async {
         await http.runWithClient(
@@ -656,6 +978,49 @@ function createPlugin() {
       );
 
       test(
+        'bundled permissions still approve additions on a versioned host',
+        () async {
+          await loader.dispose();
+          loader = PluginLoaderService(
+            kvStore: FakeKeyValueStoreService(),
+            hostVersion: '0.9.5',
+          );
+          await loader.initialize();
+          for (final plugin in loader.availablePlugins) {
+            await loader.removePlugin(plugin.id);
+          }
+          final versionedService = PluginSourceService(
+            loader,
+            canonicalBundledRepos: const {bundledId: canonicalRepo},
+          );
+
+          await http.runWithClient(
+            () => versionedService.installFromGitHubRelease(canonicalRepo),
+            () => gitHubClient(
+              releaseArchive: pluginArchive(
+                pluginId: bundledId,
+                permissions: const ['log'],
+              ),
+            ),
+          );
+          await http.runWithClient(
+            () => versionedService.updateAllPlugins(),
+            () => gitHubClient(
+              tag: 'v1.1.0',
+              releaseArchive: pluginArchive(
+                pluginId: bundledId,
+                version: '1.1.0',
+                permissions: const ['log', 'api'],
+              ),
+            ),
+          );
+
+          expect(loader.getPluginManifest(bundledId)!.version, '1.1.0');
+          expect(versionedService.sourceFor(bundledId)!.pendingUpdate, isNull);
+        },
+      );
+
+      test(
         'branch source addition waits even on the canonical repository',
         () async {
           await http.runWithClient(
@@ -682,6 +1047,73 @@ function createPlugin() {
 
           expect(loader.getPluginManifest(bundledId)!.version, '1.0.0');
           final pending = provenanceService.sourceFor(bundledId)!.pendingUpdate;
+          expect(pending, isNotNull);
+          expect(pending!.addedPermissions, ['api']);
+        },
+      );
+    });
+
+    group('auto flow calibration permission policy', () {
+      const autoFlowId = 'auto-flow-cal.reaplugin';
+      const canonicalRepo = 'decentespresso/decaid-de1-autocal-plugin';
+
+      Future<void> installFrom(String repo) => http.runWithClient(
+        () => service.installFromGitHubRelease(
+          repo,
+          approveExtensionManagement: (_) async => false,
+        ),
+        () => gitHubClient(
+          releaseArchive: pluginArchive(
+            pluginId: autoFlowId,
+            version: '1.0.0',
+            permissions: const ['log'],
+          ),
+        ),
+      );
+
+      Future<void> updateTo(String tag, List<String> permissions) =>
+          http.runWithClient(
+            () => service.updateAllPlugins(),
+            () => gitHubClient(
+              tag: tag,
+              assets: ['auto-flow-cal-${tag.substring(1)}.zip'],
+              releaseArchive: pluginArchive(
+                pluginId: autoFlowId,
+                version: tag.substring(1),
+                permissions: permissions,
+              ),
+            ),
+          );
+
+      test(
+        'canonical bundled repo addition within the bundle is approved',
+        () async {
+          await installFrom(canonicalRepo);
+          await updateTo('v2.2.0', const ['log', 'api']);
+
+          expect(loader.getPluginManifest(autoFlowId)!.version, '2.2.0');
+          expect(service.sourceFor(autoFlowId)!.pendingUpdate, isNull);
+        },
+      );
+
+      test('canonical bundled repo addition beyond the bundle waits', () async {
+        await installFrom(canonicalRepo);
+        await updateTo('v2.2.0', const ['log', 'network.tcp']);
+
+        expect(loader.getPluginManifest(autoFlowId)!.version, '1.0.0');
+        final pending = service.sourceFor(autoFlowId)!.pendingUpdate;
+        expect(pending, isNotNull);
+        expect(pending!.addedPermissions, ['network.tcp']);
+      });
+
+      test(
+        'alternative source does not inherit the bundled exception',
+        () async {
+          await installFrom('acme/auto-flow-cal');
+          await updateTo('v2.2.0', const ['log', 'api']);
+
+          expect(loader.getPluginManifest(autoFlowId)!.version, '1.0.0');
+          final pending = service.sourceFor(autoFlowId)!.pendingUpdate;
           expect(pending, isNotNull);
           expect(pending!.addedPermissions, ['api']);
         },
