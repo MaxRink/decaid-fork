@@ -52,6 +52,16 @@ class _PendingFakeResolve {
   final Completer<void> completer = Completer<void>();
 }
 
+class _ResolveFailedWithService
+    extends BonsoirDiscoveryServiceResolveFailedEvent {
+  const _ResolveFailedWithService(this._service);
+
+  final BonsoirService _service;
+
+  @override
+  BonsoirService? get service => _service;
+}
+
 class _FakeBonsoirAction extends BonsoirAction<BonsoirDiscoveryEvent>
     with ServiceResolver {
   _FakeBonsoirAction({
@@ -521,6 +531,25 @@ void main() {
     );
     expect(invalidAddress.addresses, ['192.168.1.5', 'fe80::1']);
     expect(invalidAddress.host, '192.168.1.5');
+  });
+
+  test('rejects scoped IPv4 and malformed IPv6 scope suffixes', () {
+    final service = PluginMdnsService.fromBonsoir(
+      BonsoirService(
+        name: 'Mahlkoenig grinder scoped',
+        type: '_https._tcp',
+        port: 443,
+        hostAddresses: const [
+          '192.168.1.5%eth0',
+          '192.168.1.5%',
+          'fe80::1%eth0',
+          'fe80::1%',
+          'fe80::1%eth0%eth1',
+          '10.0.0.2',
+        ],
+      ),
+    );
+    expect(service.addresses, ['10.0.0.2', 'fe80::1%eth0']);
   });
 
   group('host.discovery.browse', () {
@@ -2640,6 +2669,130 @@ void main() {
       });
     });
 
+    test(
+      'late rejection from a consumed resolve does not release its replacement',
+      () {
+        fakeAsync((async) {
+          final session = _startBonsoirSession(
+            '_https._tcp',
+            const Duration(seconds: 1),
+            (name) => name.startsWith('Mahlkoenig grinder'),
+          );
+          List<PluginMdnsService>? result;
+          Object? error;
+          unawaited(
+            session.result.then<void>(
+              (services) {
+                result = services;
+              },
+              onError: (Object e, StackTrace _) {
+                error = e;
+              },
+            ),
+          );
+          async.flushMicrotasks();
+          final action = platform.actions.single;
+          const name = 'Mahlkoenig grinder replacement txt';
+
+          action.emitEvent(
+            BonsoirDiscoveryServiceFoundEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+              ),
+            ),
+          );
+          action.emitEvent(
+            BonsoirDiscoveryServiceResolvedEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+                hostname: 'first.local',
+                hostAddresses: const ['192.168.24.1'],
+              ),
+            ),
+          );
+          action.emitEvent(
+            BonsoirDiscoveryServiceLostEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+              ),
+            ),
+          );
+          action.emitEvent(
+            BonsoirDiscoveryServiceFoundEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+              ),
+            ),
+          );
+          action.emitEvent(
+            BonsoirDiscoveryServiceUpdatedEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 0,
+                attributes: const {'serial': 'replacement'},
+              ),
+            ),
+          );
+          async.flushMicrotasks();
+          expect(action.resolveCalls, 2);
+
+          action.acknowledgeNamedResolve(name, fail: true);
+          async.flushMicrotasks();
+          expect(
+            action.resolveCalls,
+            2,
+            reason: 'late rejection must not release the replacement resolve',
+          );
+
+          action.emitEvent(
+            BonsoirDiscoveryServiceFoundEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+              ),
+            ),
+          );
+          async.flushMicrotasks();
+          expect(
+            action.resolveCalls,
+            2,
+            reason: 'replacement still owns the occupied result slot',
+          );
+
+          action.emitEvent(
+            BonsoirDiscoveryServiceResolvedEvent(
+              service: BonsoirService(
+                name: name,
+                type: '_https._tcp',
+                port: 443,
+                hostname: 'replacement.local',
+                hostAddresses: const ['192.168.24.2'],
+                attributes: const {'serial': 'resolver-stale'},
+              ),
+            ),
+          );
+          async.elapse(const Duration(seconds: 1));
+          async.flushMicrotasks();
+
+          expect(error, isNull);
+          expect(result, isNotNull);
+          final service = result!.single;
+          expect(service.host, 'replacement.local');
+          expect(service.txt, {'serial': 'replacement'});
+        });
+      },
+    );
+
     test('service loss releases retained results and queued capacity', () {
       fakeAsync((async) {
         final session = _startBonsoirSession(
@@ -2837,6 +2990,76 @@ void main() {
         );
       });
     });
+
+    test(
+      'failure with service identity releases only the matching attempt',
+      () {
+        fakeAsync((async) {
+          final session = _startBonsoirSession(
+            '_https._tcp',
+            const Duration(seconds: 1),
+            (name) => name.startsWith('Mahlkoenig grinder'),
+          );
+          List<PluginMdnsService>? result;
+          Object? error;
+          unawaited(
+            session.result.then<void>(
+              (services) {
+                result = services;
+              },
+              onError: (Object e, StackTrace _) {
+                error = e;
+              },
+            ),
+          );
+          async.flushMicrotasks();
+          final action = platform.actions.single;
+          const a = 'Mahlkoenig grinder identity A';
+          const b = 'Mahlkoenig grinder identity B';
+
+          for (final name in [a, b]) {
+            action.emitEvent(
+              BonsoirDiscoveryServiceFoundEvent(
+                service: BonsoirService(
+                  name: name,
+                  type: '_https._tcp',
+                  port: 443,
+                ),
+              ),
+            );
+          }
+          action.acknowledgePendingResolves();
+          async.flushMicrotasks();
+          expect(action.resolveCalls, 2);
+
+          action.emitEvent(
+            _ResolveFailedWithService(
+              BonsoirService(name: b, type: '_https._tcp', port: 443),
+            ),
+          );
+          async.flushMicrotasks();
+          expect(error, isNull);
+
+          action.emitEvent(
+            BonsoirDiscoveryServiceResolvedEvent(
+              service: BonsoirService(
+                name: a,
+                type: '_https._tcp',
+                port: 443,
+                hostname: 'identity-a.local',
+                hostAddresses: const ['192.168.25.1'],
+              ),
+            ),
+          );
+          async.elapse(const Duration(seconds: 1));
+          async.flushMicrotasks();
+
+          expect(error, isNull);
+          expect(result, isNotNull);
+          expect(result!.single.name, a);
+        });
+      },
+    );
 
     test(
       'out-of-order resolution failure aborts browsing instead of guessing',

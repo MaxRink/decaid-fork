@@ -134,9 +134,15 @@ bool _startsWithIgnoreCase(String value, String prefix) =>
 
 InternetAddress? _parseIpAddress(String address) {
   final scopeIndex = address.indexOf('%');
-  final host = scopeIndex < 0 ? address : address.substring(0, scopeIndex);
-  if (host.isEmpty) return null;
-  return InternetAddress.tryParse(host);
+  if (scopeIndex < 0) {
+    return address.isEmpty ? null : InternetAddress.tryParse(address);
+  }
+  final host = address.substring(0, scopeIndex);
+  final zone = address.substring(scopeIndex + 1);
+  if (host.isEmpty || zone.isEmpty || zone.contains('%')) return null;
+  final parsed = InternetAddress.tryParse(host);
+  if (parsed == null || parsed.type != InternetAddressType.IPv6) return null;
+  return parsed;
 }
 
 bool _isIpv4Address(String address) =>
@@ -308,6 +314,11 @@ class _NativeResolutionAttempt {
   final String name;
   bool released = false;
   bool lost = false;
+  bool consumed = false;
+}
+
+class _ResolutionHandle {
+  bool consumed = false;
 }
 
 class _PrunedResolutionTombstones {
@@ -632,6 +643,7 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
     final nativeAttempts = ListQueue<Object>();
     final lostResolveNames = <String>{};
     final pendingTxtUpdates = <String, Map<String, String>>{};
+    final activeResolutionHandles = <String, _ResolutionHandle>{};
     var releasedAttemptCount = 0;
     var resolutionAborted = false;
 
@@ -735,6 +747,7 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
     }
 
     void resolveFinished(String name) {
+      activeResolutionHandles.remove(name)?.consumed = true;
       if (releaseInFlight(name) && !_closed && !resolutionAborted) {
         drainResolves();
       }
@@ -796,12 +809,24 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
           entry.released,
     );
 
+    _NativeResolutionAttempt? findAttemptByName(String name) {
+      _NativeResolutionAttempt? released;
+      for (final entry in nativeAttempts) {
+        if (entry is _NativeResolutionAttempt && entry.name == name) {
+          if (!entry.released) return entry;
+          released ??= entry;
+        }
+      }
+      return released;
+    }
+
     _NativeResolutionAttempt? takeLiveAttempt(String name) {
       for (final entry in nativeAttempts) {
         if (entry is _NativeResolutionAttempt &&
             entry.name == name &&
             !entry.released) {
           nativeAttempts.remove(entry);
+          entry.consumed = true;
           updateResolutionStateCount();
           return entry;
         }
@@ -835,6 +860,7 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
       }
       if (named != null) {
         nativeAttempts.remove(named);
+        named.consumed = true;
         releasedAttemptCount--;
         updateResolutionStateCount();
         return true;
@@ -858,6 +884,8 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
     }
 
     void rejectAttempt(_NativeResolutionAttempt attempt) {
+      if (attempt.consumed) return;
+      attempt.consumed = true;
       var freedNativeSlot = false;
       final removed = nativeAttempts.remove(attempt);
       if (removed) {
@@ -896,6 +924,8 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
         final service = nextService;
         final name = service.name;
         inFlightResolveSet.add(name);
+        final handle = _ResolutionHandle();
+        activeResolutionHandles[name] = handle;
         final awaitsNativeOutcome = service.hostAddresses.isEmpty;
         _NativeResolutionAttempt? attempt;
         if (awaitsNativeOutcome) {
@@ -918,6 +948,7 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
         unawaited(
           operation.then<void>(
             (_) {
+              if (handle.consumed) return;
               if (!awaitsNativeOutcome) {
                 retainResolved(service);
                 resolveFinished(name);
@@ -925,8 +956,10 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
             },
             onError: (Object _, StackTrace _) {
               if (attempt != null) {
+                if (attempt.consumed) return;
                 rejectAttempt(attempt);
               } else {
+                if (handle.consumed) return;
                 pendingTxtUpdates.remove(name);
                 resolveFinished(name);
               }
@@ -1000,6 +1033,17 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
             case BonsoirDiscoveryServiceResolveFailedEvent():
               if (_closed || resolutionAborted) break;
               if (nativeAttempts.isEmpty) break;
+              final failedService = event.service;
+              if (failedService != null) {
+                if (!_sameServiceType(failedService.type, serviceType)) break;
+                final failedName = failedService.name;
+                if (!accepts(failedName)) break;
+                final attempt = findAttemptByName(failedName);
+                if (attempt != null) {
+                  rejectAttempt(attempt);
+                }
+                break;
+              }
               final liveCount = liveAttemptCount();
               final tombstoneCount = nativeRequestCount() - liveCount;
               if (liveCount == 0) {
@@ -1011,6 +1055,7 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
                   // liveCount == 0 means this entry was already released by
                   // Lost; its pending TXT metadata was cleared then and a
                   // newer same-name attempt may own pendingTxtUpdates now.
+                  entry.consumed = true;
                   if (entry.released) {
                     releasedAttemptCount--;
                   } else {
@@ -1023,10 +1068,14 @@ class _BonsoirMdnsBrowse implements PluginMdnsBrowseSession {
               } else if (liveCount == 1 && tombstoneCount == 0) {
                 final entry = nativeAttempts.removeFirst();
                 if (entry is _NativeResolutionAttempt && !entry.released) {
+                  entry.consumed = true;
                   updateResolutionStateCount();
                   pendingTxtUpdates.remove(entry.name);
                   resolveFinished(entry.name);
                 } else {
+                  if (entry is _NativeResolutionAttempt) {
+                    entry.consumed = true;
+                  }
                   updateResolutionStateCount();
                 }
               } else {
